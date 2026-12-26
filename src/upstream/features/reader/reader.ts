@@ -7,33 +7,88 @@ import { reconcileReaderToolbarAfterInitialization } from "./readerToolbarLifecy
 import { getReaderInstances,getReaderOuterDocument,unregisterReaderEventListenersByPluginID } from "../../utils/reader.ts";
 import { takeStaleOwnedEntries } from "./readerResourceLifecycle.ts";
 import { registerNotify } from "../../platform/zotero/notifier.ts";
+
+  function highlightPosition(item: Zotero.Item) {
+    const position = JSON.parse(item.annotationPosition);
+    if (!Number.isSafeInteger(position?.pageIndex) || position.pageIndex < 0
+        || position.nextPageRects != null || !Array.isArray(position.rects) || !position.rects.length
+        || !position.rects.every(rect => Array.isArray(rect) && rect.length === 4 && rect.every(Number.isFinite)
+          && rect[0] < rect[2] && rect[1] < rect[3])) return;
+    return position;
+  }
+
+  function prepareHighlightMerge(reader, keys: string[]) {
+    const attachment: Zotero.Item = reader._item;
+    const manager = reader._internalReader?._annotationManager;
+    if (!attachment?.isPDFAttachment() || attachment.deleted || reader._isReadOnly?.()
+        || reader._internalReader?._state?.readOnly || keys[0] === keys[1]
+        || manager?._savingInProgress || keys.some(key => manager?._unsavedAnnotations?.has(key))) return;
+    const highlights: { item: Zotero.Item; position: { pageIndex: number; rects: number[][] } }[] = [];
+    for (const key of keys) {
+      const item = Zotero.Items.getByLibraryAndKey(attachment.libraryID, key);
+      if (!item || item.parentID !== attachment.id || item.deleted || !item.isAnnotation()
+          || item.annotationType !== "highlight" || item.annotationIsExternal || !item.isEditable()) return;
+      const position = highlightPosition(item);
+      if (!position) return;
+      highlights.push({ item, position });
+    }
+    const [first, second] = highlights.sort((a, b) => a.position.pageIndex - b.position.pageIndex);
+    if (second.position.pageIndex !== first.position.pageIndex + 1 || !second.item.isEditable("erase")
+        || first.item.annotationColor !== second.item.annotationColor
+        || first.item.annotationAuthorName !== second.item.annotationAuthorName
+        || Object.keys(second.item.getRelations()).length) return;
+    const position = JSON.stringify({ ...first.position, nextPageRects: second.position.rects });
+    if (position.length > Zotero.Annotations.ANNOTATION_POSITION_MAX_SIZE) return;
+    return { retained: first.item, removed: second.item, position };
+  }
+
   export function mergeAnnotations() {
     let active = true;
     const handler = event => {
-      if (!active) {
+      const { reader, params, append } = event;
+      if (!active || params.ids?.length !== 2) return;
+      const keys = Array.from<string>(params.ids);
+      try {
+        if (!prepareHighlightMerge(reader, keys)) return;
+      } catch (error) {
+        ztoolkit.log("Could not read the selected highlights", error);
         return;
       }
-      const {
-        reader,
-        params,
-        append
-      } = event;
       append({
         label: getString("merge"),
-        onCommand() {
-          if (!active) {
-            return;
+        async onCommand() {
+          if (!active) return;
+          const changed: Zotero.Item[] = [];
+          try {
+            await Zotero.DB.executeTransaction(async () => {
+              if (!active) return;
+              // Recheck after waiting for the transaction. The items can change while the menu is open.
+              const merge = prepareHighlightMerge(reader, keys);
+              if (!merge) throw new Error("Selected highlights can no longer be merged");
+              const { retained, removed, position } = merge;
+              changed.push(retained, removed);
+              retained.annotationPosition = position;
+              retained.annotationText = [retained.annotationText, removed.annotationText].filter(Boolean).join(" ");
+              retained.annotationComment = [retained.annotationComment, removed.annotationComment].filter(Boolean).join("\n");
+              for (const { tag, type } of removed.getTags()) {
+                if (!type || !retained.hasTag(tag)) retained.addTag(tag, type);
+              }
+              if (await retained.save() === false || await removed.erase() === false) {
+                throw new Error("Zotero did not complete the highlight merge");
+              }
+            });
+          } catch (error) {
+            ztoolkit.log("Failed to merge highlights", error);
+            // The DB rolled back, but Zotero also caches the modified objects.
+            for (const item of changed) {
+              try {
+                await item.reload(["primaryData", "annotation", "annotationDeferred", "tags"], true);
+              } catch (reloadError) {
+                ztoolkit.log("Failed to reload highlight after rollback", reloadError);
+              }
+            }
+            window.alert(getString("ui-error-merge-highlights"));
           }
-          const annoKeys = JSON.parse(JSON.stringify(params.ids));
-          ztoolkit.log(annoKeys);
-          const annoItems = annoKeys.map(key => Zotero.Items.getByLibraryAndKey(reader._item.libraryID, key));
-          const mergedAnnoItem = annoItems[0];
-          mergedAnnoItem.annotationText = annoItems.map(i => i.annotationText).join(" ");
-          mergedAnnoItem.annotationComment = annoItems.map(i => i.annotationComment).join(" ");
-          annoItems.slice(1).forEach(e => e.erase());
-          annoItems.forEach(async e => {
-            await e.saveTx();
-          });
         }
       });
     };

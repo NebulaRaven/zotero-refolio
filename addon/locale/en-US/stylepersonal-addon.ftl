@@ -914,6 +914,7 @@ stylepersonal-ui-swap-direction = Swap direction
 stylepersonal-ui-save = Save
 stylepersonal-ui-citation-saved = Citation saved.
 stylepersonal-ui-error-citation-select-two = Select two different papers from the same library.
+stylepersonal-ui-error-merge-highlights = Could not merge the highlights. Reopen the PDF to check the original annotations.
 stylepersonal-ui-error-storage-read = Refolio could not read { $file } and has paused writes to this file. Check file access and restart Zotero.
 stylepersonal-ui-error-storage-invalid = Refolio could not parse { $file } and has paused writes to this file. Repair it or restore a backup, then restart Zotero.
 stylepersonal-prompt-migration-result = Imported { $count } reading records ({ $hours } hours). Skipped { $skipped }. Failed { $failed }.

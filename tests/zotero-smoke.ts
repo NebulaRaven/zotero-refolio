@@ -521,6 +521,60 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
       report.pdfPageCount = view.pagesCount;
     } finally { reader.close(); }
   });
+  await check('Adjacent PDF highlights merge in one transaction and retain both pages and tags', async () => {
+    const attachment = await Zotero.Attachments.importFromFile({ file: options.fixture, parentItemID: target.id });
+    const highlight = async (pageIndex: number, text: string, rect: number[]) => {
+      const item = new Zotero.Item('annotation');
+      item.libraryID = libraryID;
+      item.parentID = attachment.id;
+      item.annotationType = 'highlight';
+      item.annotationIsExternal = false;
+      item.annotationText = text;
+      item.annotationComment = 'Page ' + (pageIndex + 1);
+      item.annotationPageLabel = String(pageIndex + 1);
+      item.annotationSortIndex = String(pageIndex).padStart(5, '0') + '|000000|00072';
+      item.annotationColor = '#ffd400';
+      item.annotationPosition = JSON.stringify({ pageIndex, rects: [rect] });
+      item.addTag('Page-' + pageIndex);
+      await item.saveTx({ skipSelect: true });
+      return item;
+    };
+    const first = await highlight(0, 'Refolio', [72, 716, 129, 736]);
+    const second = await highlight(1, 'Reader', [133, 716, 193, 736]);
+    const reader = await Zotero.Reader.open(attachment.id) as _ZoteroTypes.ReaderInstance<'pdf'> & { close(): void };
+    assert(reader, 'Could not open the annotated PDF');
+    const alert = win.alert;
+    const warnings: string[] = [];
+    try {
+      await reader._initPromise;
+      win.alert = (message?: string) => { warnings.push(String(message)); };
+      const actions: Array<() => Promise<void>> = [];
+      const menu = Zotero.Reader as typeof Zotero.Reader & { _dispatchEvent(event: object): void };
+      menu._dispatchEvent({ type: 'createAnnotationContextMenu', reader, doc: reader._iframeWindow!.document,
+        params: { ids: [second.key, first.key] },
+        append: entry => { if (entry.label === api.getString('merge')) actions.push(entry.onCommand); } });
+      assert(actions.length === 1, 'Expected one merge command for the selected PDF highlights');
+      const count = () => Zotero.DB.valueQueryAsync<number>('SELECT COUNT(*) FROM itemAnnotations WHERE parentItemID=?', [attachment.id]);
+      const storedPosition = () => Zotero.DB.valueQueryAsync<string>('SELECT position FROM itemAnnotations WHERE itemID=?', [first.id]);
+      // Force deletion to fail after the real save. Neither the database nor the item cache may keep the merge.
+      let attempted = false;
+      Object.defineProperty(second, 'erase', { configurable: true, value: async () => {
+        attempted = Zotero.DB.inTransaction() && !!JSON.parse(String(await storedPosition())).nextPageRects;
+        return false;
+      } });
+      try { await actions[0](); } finally { Reflect.deleteProperty(second, 'erase'); }
+      assert(attempted && warnings.length === 1, 'Merge did not detect a refused deletion inside the transaction');
+      assert(await count() === 2 && !JSON.parse(String(await storedPosition())).nextPageRects, 'Failed merge changed the database');
+      assert(String(first.annotationText) === 'Refolio' && !first.hasTag('Page-1'), 'Failed merge changed the cached highlight');
+      await actions[0]();
+      assert(warnings.length === 1 && await count() === 1, 'The second highlight was not deleted after saving the first');
+      await first.reload(['annotation', 'annotationDeferred', 'tags'], true);
+      const position = JSON.parse(String(await storedPosition()));
+      assert(position.pageIndex === 0 && position.rects[0][0] === 72 && position.nextPageRects[0][0] === 133, 'Missing PDF highlight coordinates');
+      assert(first.annotationText === 'Refolio Reader' && first.annotationComment === 'Page 1\nPage 2', 'Merged text or comments are missing');
+      assert(first.hasTag('Page-0') && first.hasTag('Page-1'), 'Merged tags are missing');
+    } finally { win.alert = alert; reader.close(); }
+  });
   await check('Explicit legacy reading import persists once while recording remains off', async () => {
     const source = new Zotero.Item('computerProgram');
     source.libraryID = libraryID;

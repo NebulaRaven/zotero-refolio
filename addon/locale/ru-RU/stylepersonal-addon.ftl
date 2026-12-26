@@ -894,6 +894,7 @@ stylepersonal-ui-swap-direction = Изменить направление
 stylepersonal-ui-save = Сохранить
 stylepersonal-ui-citation-saved = Цитирование сохранено.
 stylepersonal-ui-error-citation-select-two = Выберите две разные работы из одной библиотеки.
+stylepersonal-ui-error-merge-highlights = Не удалось объединить выделения. Откройте PDF заново и проверьте исходные аннотации.
 stylepersonal-ui-error-storage-read = Refolio не удалось прочитать файл { $file }. Запись в него приостановлена. Проверьте права доступа и перезапустите Zotero.
 stylepersonal-ui-error-storage-invalid = Refolio не удалось разобрать содержимое файла { $file }. Запись в него приостановлена. Исправьте файл или восстановите его из резервной копии и перезапустите Zotero.
 stylepersonal-prompt-migration-result = Импортировано записей о чтении: { $count } ({ $hours } ч). Пропущено: { $skipped }. Ошибок: { $failed }.
