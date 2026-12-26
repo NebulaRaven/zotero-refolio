@@ -1,6 +1,45 @@
 import { setPref } from "../../utils/prefs.ts";
 import { getPref } from "../../utils/prefs.ts";
 import { replaceOwnedProperty } from "../../utils/ownedResource.ts";
+import { getString } from "../../utils/locale.ts";
+
+  export interface ReadingTimeEntry {
+    item: Zotero.Item;
+    record: { page: number; data: Record<number, number> };
+  }
+  type ReadingTimeUpdate = (stored: ReadingTimeEntry["record"] | undefined) => ReadingTimeEntry["record"];
+  type ReadingTimeMode = "live" | "collected";
+  type WriteMode = ReadingTimeMode | "import";
+
+  // Other fields and the note title still belong to the original row. A group ID,
+  // unlike a local library ID, also identifies the group on another synced device.
+  function storageField(item: { libraryID?: number }, key: string): string {
+    if (key !== "readingTime" || !item.libraryID) return key;
+    if (item.libraryID === Zotero.Libraries.userLibraryID) return "readingTime:user";
+    const library = Zotero.Libraries.get(item.libraryID);
+    if (library && library.libraryType === "group" && library.libraryTypeID) return `readingTime:group:${library.libraryTypeID}`;
+    return `readingTime:library:${item.libraryID}`;
+  }
+
+  function existingField(row: Record<string, unknown>, item: Zotero.Item, key: string, field = storageField(item, key)): string {
+    if (field === key || Object.hasOwn(row, field) || !Object.hasOwn(row, key)) return field;
+    // Unscoped time can only be attributed once, and only if the key has one owner.
+    // Leave the original intact even when a collision makes its origin unknowable.
+    if (Object.keys(row).some(name => name.startsWith("readingTime:"))
+        || !Zotero.Items.getIDFromLibraryAndKey(item.libraryID, item.key)) return field;
+    // Keep collisions local to this profile. Deleting a duplicate later cannot prove who owned the old time.
+    const collision = `readingProgress.ambiguousLegacy.${item.key}`;
+    if (getPref(collision) === true) return field;
+    const ambiguous = Zotero.Libraries.getAll().some(library =>
+      library.libraryID !== item.libraryID && Zotero.Items.getIDFromLibraryAndKey(library.libraryID, item.key));
+    if (ambiguous) setPref(collision, true);
+    return ambiguous ? field : key;
+  }
+
+  function isStorageObject(value: unknown): value is Record<string, unknown> {
+    return !!value && typeof value === "object" && !Array.isArray(value);
+  }
+
   export var READING_PROGRESS_RECORDING_PREF = "readingProgress.recordingEnabled";
   export function isReadingProgressRecordingEnabled(readPreference = getPref) {
     return readPreference(READING_PROGRESS_RECORDING_PREF) !== false;
@@ -16,6 +55,8 @@ import { replaceOwnedProperty } from "../../utils/ownedResource.ts";
     declare cache: Record<string, any>;
     declare writeTimer: number | undefined;
     declare writePromise: Promise<void> | undefined;
+    declare batchDone: Promise<void> | undefined;
+    declare loadError: Error | undefined;
 
     constructor(filename) {
       this.disposed = false;
@@ -24,26 +65,26 @@ import { replaceOwnedProperty } from "../../utils/ownedResource.ts";
       this.init(filename);
     }
     async init(filename) {
-      let isExists = false;
+      this.cache = {};
+      let errorKey = "ui-error-storage-read";
       try {
-        isExists = await IOUtils.exists(filename);
-      } catch {
-        isExists = false;
-      }
-      try {
-        this.filename = isExists ? filename : PathUtils.joinRelative(Zotero.DataDirectory.dir, `${filename}.json`);
+        this.filename = PathUtils.isAbsolute(filename) ? filename : PathUtils.joinRelative(Zotero.DataDirectory.dir, `${filename}.json`);
+        if (!await IOUtils.exists(this.filename)) return;
         const rawString = await Zotero.File.getContentsAsync(this.filename);
-        this.cache = JSON.parse(rawString as string);
+        errorKey = "ui-error-storage-invalid";
+        const loaded = JSON.parse(rawString as string);
+        if (!isStorageObject(loaded)) throw new Error("Invalid Refolio storage structure");
         // Earlier versions saved an empty entry for every item and journal they were only asked about.
-        for (const key in this.cache) {
-          const entry = this.cache[key];
-          if (entry && typeof entry === "object" && Object.keys(entry).length === 0) {
-            delete this.cache[key];
-          }
+        for (const [key, entry] of Object.entries(loaded)) {
+          if (!isStorageObject(entry)) throw new Error("Invalid Refolio storage entry");
+          if (!Object.keys(entry).length) delete loaded[key];
         }
-        ztoolkit.log(this.cache);
-      } catch {
-        this.cache = {};
+        this.cache = loaded;
+      } catch (error) {
+        const message = getString(errorKey, { args: { file: this.filename || filename } });
+        this.loadError = new Error(message, { cause: error });
+        ztoolkit.log("Refolio storage is read-only", error);
+        window.alert(message);
       } finally {
         this.lock.resolve();
       }
@@ -53,17 +94,28 @@ import { replaceOwnedProperty } from "../../utils/ownedResource.ts";
         window.console.log("cache is undefined");
         return;
       }
-      return this.cache[item.key]?.[key];
+      const row = this.cache[item.key];
+      return row?.[existingField(row, item, key)];
     }
-    async set(item, key, value) {
-      if (this.disposed || !shouldPersistStorageKey(key)) {
+    set(item, key, value) {
+      return this.updateValue(item, key, () => value);
+    }
+    updateReadingTime(item: Zotero.Item, update: ReadingTimeUpdate, mode: ReadingTimeMode = "live") {
+      return this.updateValue(item, "readingTime", update, mode);
+    }
+    private async updateValue(item, key, update: (stored: any) => unknown, mode: ReadingTimeMode = "live") {
+      if (this.disposed || mode === "live" && !shouldPersistStorageKey(key)) {
         return;
       }
       await this.lock.promise;
-      if (this.disposed || !shouldPersistStorageKey(key)) {
+      while (this.batchDone) await this.batchDone;
+      if (this.disposed || mode === "live" && !shouldPersistStorageKey(key)) {
         return;
       }
-      (this.cache[item.key] ??= {})[key] = value;
+      if (this.loadError) throw this.loadError;
+      const row = this.cache[item.key] ??= {};
+      const field = storageField(item, key);
+      row[field] = update(row[existingField(row, item, key, field)]);
       this.writeVersion += 1;
       if (this.writeTimer !== undefined) {
         window.clearTimeout(this.writeTimer);
@@ -72,6 +124,64 @@ import { replaceOwnedProperty } from "../../utils/ownedResource.ts";
         this.writeTimer = undefined;
         this.flush().catch(error => ztoolkit.log("Failed to persist Refolio storage", error));
       }, 0);
+    }
+    // Stage edits separately so a failed write cannot leak into a later timer, flush or shutdown.
+    // Copy only the affected rows. Readers keep seeing the previous values until the write succeeds.
+    async setAndFlush(entries: Array<{ item: { key: string; libraryID?: number }; key: string; value: unknown }>): Promise<void> {
+      if (!entries.length) return;
+      await this.lock.promise;
+      while (this.batchDone || this.writePromise) await (this.batchDone ?? this.writePromise);
+      if (this.loadError) throw this.loadError;
+      if (this.disposed) throw new Error("Storage is disposed");
+      const rows = new Map<string, Record<string, unknown>>();
+      for (const { item, key, value } of entries) {
+        if (!shouldPersistStorageKey(key)) continue;
+        const row = rows.get(item.key) ?? { ...this.cache[item.key] };
+        const field = storageField(item, key);
+        if (value === undefined) delete row[field];
+        else row[field] = value;
+        rows.set(item.key, row);
+      }
+      if (rows.size) await this.commitRows(rows);
+    }
+    private async commitRows(rows: Map<string, Record<string, unknown>>) {
+      const next = { ...this.cache, ...Object.fromEntries(rows) };
+      for (const [key, row] of rows) if (!Object.keys(row).length) delete next[key];
+      const write = (async () => {
+        await Zotero.File.putContentsAsync(this.filename, JSON.stringify(next));
+        this.cache = next;
+        this.writeVersion = 0;
+      })();
+      // Only the initiating caller gets the error. Later unrelated writes must still run.
+      this.batchDone = Promise.allSettled([write]).then(() => { this.batchDone = undefined; });
+      await write;
+    }
+    // A requested import is independent of the timer preference. Save the batch once, without
+    // replacing any reading record created before or during the lookup of legacy notes.
+    async importReadingTime(entries: ReadingTimeEntry[]) {
+      await this.lock.promise;
+      while (this.batchDone || this.writePromise) await (this.batchDone ?? this.writePromise);
+      if (this.loadError) throw this.loadError;
+      if (this.disposed) throw new Error("Storage is disposed");
+      const imported: ReadingTimeEntry[] = [];
+      const rows = new Map<string, Record<string, unknown>>();
+      for (const entry of entries) {
+        const key = entry.item.key;
+        const row = rows.get(key) ?? this.cache[key] ?? {};
+        const field = storageField(entry.item, "readingTime");
+        if (Object.hasOwn(row, existingField(row, entry.item, "readingTime", field))) continue;
+        rows.set(key, { ...row, [field]: entry.record });
+        imported.push(entry);
+      }
+      if (imported.length) {
+        try {
+          await this.commitRows(rows);
+        } catch (error) {
+          ztoolkit.log("Could not save imported reading time", error);
+          return { imported: [], failed: imported.length };
+        }
+      }
+      return { imported, failed: 0 };
     }
     async dispose() {
       if (this.disposed) {
@@ -90,6 +200,8 @@ import { replaceOwnedProperty } from "../../utils/ownedResource.ts";
       this.cache = {};
     }
     flush(force = false): Promise<void> {
+      if (this.loadError) return Promise.resolve();
+      if (this.batchDone) return this.batchDone.then(() => this.flush(force));
       if (this.writePromise) return this.writePromise;
       if (!force && this.disposed || this.writeVersion === 0) {
         return Promise.resolve();
@@ -191,12 +303,33 @@ import { replaceOwnedProperty } from "../../utils/ownedResource.ts";
       if (this.disposed || !shouldPersistStorageKey(key)) {
         return;
       }
+      await this.enqueueWrite(item, key, () => data, "live");
+    }
+    async updateReadingTime(item: Zotero.Item, update: ReadingTimeUpdate, mode: ReadingTimeMode = "live") {
+      if (this.disposed || mode === "live" && !shouldPersistStorageKey("readingTime")) return;
+      await this.enqueueWrite(item, "readingTime", update, mode);
+    }
+    async importReadingTime(entries: ReadingTimeEntry[]) {
+      const imported: ReadingTimeEntry[] = [];
+      let failed = 0;
+      for (const entry of entries) {
+        try {
+          if (this.disposed) throw new Error("Storage is disposed");
+          if (await this.enqueueWrite(entry.item, "readingTime", () => entry.record, "import")) imported.push(entry);
+        } catch (error) {
+          ztoolkit.log("Could not import reading time into a note", error);
+          failed++;
+        }
+      }
+      return { imported, failed };
+    }
+    private async enqueueWrite(item, key, update: (stored: any) => unknown, mode: WriteMode) {
       this.pendingWrites ??= new Map();
       const previous = this.pendingWrites.get(item.key) ?? Promise.resolve();
-      const write = previous.catch(() => {}).then(() => this.setNow(item, key, data));
+      const write = previous.catch(() => {}).then(() => this.setNow(item, key, update, mode));
       this.pendingWrites.set(item.key, write);
       try {
-        await write;
+        return await write;
       } finally {
         if (this.pendingWrites.get(item.key) === write) {
           this.pendingWrites.delete(item.key);
@@ -205,28 +338,34 @@ import { replaceOwnedProperty } from "../../utils/ownedResource.ts";
     }
     // set() accepts writes only before dispose, and dispose waits for them, so an accepted write always completes:
     // the reading time saved when the recorder stops may be the only copy of the last minutes read.
-    async setNow(item, key, data) {
-      if (!shouldPersistStorageKey(key)) {
-        return;
+    private async setNow(item, key, update: (stored: any) => unknown, mode: WriteMode) {
+      if (mode === "live" && !shouldPersistStorageKey(key)) {
+        return false;
       }
       // Scanning once more before creating a note keeps a missed change from giving a key a second note.
       let noteItem = this.getNoteItem(item) ?? this.getNoteItem(item, true);
+      const noteData = noteItem ? this.getNoteData(noteItem, true) : {};
+      const field = storageField(item, key);
+      const previous = existingField(noteData, item, key, field);
+      if (mode === "import" && Object.hasOwn(noteData, previous)) return false;
+      noteData[field] = update(noteData[previous]);
+      const updated = `${item.key}\n${JSON.stringify(noteData)}`;
       if (!noteItem) {
-        const initialData = {
-          [key]: data
-        };
-        noteItem = await this.createNoteItem(`${item.key}
-${JSON.stringify(initialData)}`);
+        noteItem = await this.createNoteItem(updated);
         this.indexCreatedNote(item.key, noteItem);
-        return;
+        return true;
       }
-      const noteData = this.getNoteData(noteItem);
-      noteData[key] = data;
-      noteItem.setNote(`${item.key}
-${JSON.stringify(noteData)}`);
-      await noteItem.saveTx({
-        skipSelect: true
-      });
+      const original = noteItem.note;
+      noteItem.setNote(updated);
+      try {
+        if (await noteItem.saveTx({ skipSelect: true }) === false && key === "readingTime" && updated !== original) {
+          throw new Error("Zotero did not update the storage note");
+        }
+      } catch (error) {
+        if (noteItem.note === updated) noteItem.setNote(original);
+        throw error;
+      }
+      return true;
     }
     /**
      * @param item
@@ -241,7 +380,8 @@ ${JSON.stringify(noteData)}`);
         noteItem = this.getNoteItem(item);
       } catch {}
       if (noteItem) {
-        return this.getNoteData(noteItem)[key];
+        const data = this.getNoteData(noteItem);
+        return data[existingField(data, item, key)];
       }
     }
     /**
@@ -249,10 +389,14 @@ ${JSON.stringify(noteData)}`);
      * @param noteItem
      * @returns
      */
-    getNoteData(noteItem) {
+    getNoteData(noteItem, writing = false) {
       try {
-        return JSON.parse(noteItem.note.replace(/<.+?>/g, "").replace(/[^\n{]+/, ""));
-      } catch {
+        const text = noteItem.note.replace(/<.+?>/g, "");
+        const data = JSON.parse(text.slice(text.indexOf("{")));
+        if (!isStorageObject(data)) throw new Error("Invalid Refolio note");
+        return data;
+      } catch (error) {
+        if (writing) throw error;
         return {};
       }
     }
@@ -266,9 +410,9 @@ ${JSON.stringify(noteData)}`);
       if (note !== undefined) {
         noteItem.setNote(note);
       }
-      await noteItem.saveTx({
-        skipSelect: true
-      });
+      if (await noteItem.saveTx({ skipSelect: true }) === false) {
+        throw new Error("Zotero did not create the storage note");
+      }
       return noteItem;
     }
     /**

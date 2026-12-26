@@ -25,6 +25,7 @@ export interface TabGroup { name: string; itemIDs: number[]; }
 export interface AddonAPI {
   requests: Requests;
   storage?: LocalStorage | AddonItem;
+  readingRecorders?: Set<{ saveReadingTime(): Promise<boolean> }>;
   journalStorage?: LocalStorage;
   citationReferences?: Map<string, string[]>;
   citationReport?: { requested: number; available: number; failures: Array<{ doi: string; message: string }>; edges: GraphEdge[] };

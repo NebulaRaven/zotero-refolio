@@ -7,6 +7,67 @@ import { getString } from "../../utils/locale.ts";
 import { drawOpacityProgress } from "../../utils/draw.ts";
 import { editAnnotationColors } from "../../../app/annotationColors.ts";
 import type { Prompt } from "zotero-plugin-toolkit";
+import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
+
+  async function legacyReadingTime(note: Zotero.Item, libraryID: number): Promise<ReadingTimeEntry | undefined> {
+    const text = note.note.replace(/<.+?>/g, "");
+    const { itemKey, title, pageNum, pageTime } = JSON.parse(text.slice(text.indexOf("{")));
+    if (!Number.isSafeInteger(pageNum) || pageNum < 1 || !pageTime || typeof pageTime !== "object"
+        || !Object.keys(pageTime).length || !Object.entries(pageTime).every(([page, seconds]) =>
+          /^(0|[1-9]\d*)$/.test(page) && Number(page) < pageNum
+          && typeof seconds === "number" && Number.isFinite(seconds) && seconds >= 0)) {
+      throw new Error("Invalid legacy reading time");
+    }
+    let item: Zotero.Item | false;
+    if (itemKey) {
+      item = Zotero.Items.getByLibraryAndKey(libraryID, itemKey);
+    } else {
+      if (typeof title !== "string" || !title.trim()) return;
+      const search = new Zotero.Search({ libraryID });
+      search.addCondition("title", "is", title);
+      const ids = await search.search();
+      if (ids.length !== 1) return;
+      item = Zotero.Items.get(ids[0]);
+    }
+    if (!item || item.deleted || !item.isRegularItem() || item.libraryID !== libraryID) return;
+    return { item, record: { page: pageNum, data: pageTime } };
+  }
+
+  export async function migrateReadingTime(source: Zotero.Item, progress: (current: number, total: number) => void) {
+    const ids = source.getNotes();
+    const entries: ReadingTimeEntry[] = [];
+    let failed = 0;
+    for (const [index, id] of ids.entries()) {
+      try {
+        const note = Zotero.Items.get(id);
+        const entry = note && await legacyReadingTime(note, source.libraryID);
+        if (entry) entries.push(entry);
+      } catch (error) {
+        failed++;
+        ztoolkit.log("Invalid legacy reading note", error);
+      }
+      progress(index + 1, ids.length);
+      if ((index + 1) % 50 === 0) await Zotero.Promise.delay(0);
+    }
+    let imported: ReadingTimeEntry[] = [];
+    try {
+      const api = addon.api;
+      const saved = await Promise.all(Array.from(api.readingRecorders ?? [], recorder => recorder.saveReadingTime()));
+      if (saved.includes(false)) throw new Error("Could not save current reading time before migration");
+      if (!api.storage) throw new Error("Reading storage unavailable");
+      if ("flush" in api.storage) await api.storage.flush();
+      const result = await api.storage.importReadingTime(entries);
+      imported = result.imported;
+      failed += result.failed;
+    } catch (error) {
+      failed += entries.length;
+      ztoolkit.log("Could not migrate reading time", error);
+    }
+    const seconds = imported.reduce((sum, { record }) =>
+      Object.values(record.data).reduce((total, value) => total + value, sum), 0);
+    return { count: imported.length, skipped: ids.length - failed - imported.length, failed, hours: (seconds / 3600).toFixed(2) };
+  }
+
   /** Search-result summary: field values stay plain text and the publication is italicized. */
   export function appendItemDescription(parent, item) {
     const parts: Array<string | { italic: string }> = [];
@@ -228,8 +289,9 @@ import type { Prompt } from "zotero-plugin-toolkit";
                   type: "click",
                   listener: () => {
                     prompt.promptNode.style.display = "none";
-                    Zotero_Tabs.select("zotero-pane");
-                    ZoteroPane.selectItem(item.id);
+                    // selectItem switches to the matching library tab, opening one if needed.
+                    const owner = prompt.promptNode.ownerDocument.defaultView;
+                    return (owner?.ZoteroPane ?? ZoteroPane).selectItem(item.id);
                   }
                 }],
                 styles: {
@@ -386,46 +448,13 @@ import type { Prompt } from "zotero-plugin-toolkit";
         });
         tipNode.appendChild(progress);
         progress.style.width = "0%";
-        const ids = ZoteroPane.getSelectedItems()[0].getNotes();
-        let totalTime = 0;
-        for (let i = 0; i < ids.length; i++) {
-          const noteItem = Zotero.Items.get(ids[i]);
-          if (!noteItem) {
-            continue;
-          }
-          try {
-            const data = JSON.parse(noteItem.note.replace(/<.+?>/g, "").replace(/[^\n{]+/, ""));
-            if (!data.itemKey) {
-              const s = new Zotero.Search();
-              s.addCondition("title", "contains", data.title);
-              const match = Zotero.Items.get((await s.search())[0]);
-              if (!match) {
-                continue;
-              }
-              data.itemKey = match.key;
-              ztoolkit.log(data.itemKey);
-            }
-            totalTime += Object.values(data.pageTime as Record<string, number>).reduce((a, b) => a + b, 0);
-            const record = {
-              page: data.pageNum,
-              data: data.pageTime
-            };
-            if (data.itemKey) {
-              addon.api.storage!.set(Zotero.Items.getByLibraryAndKey(1, data.itemKey), "readingTime", record);
-            }
-          } catch {}
-          progress.style.width = `${i / ids.length * 100}%`;
-          prompt.inputNode.value = getString("ui-migration-progress", { args: { current: i, total: ids.length } });
-          await Zotero.Promise.delay(10);
-        }
+        const result = await migrateReadingTime(ZoteroPane.getSelectedItems()[0], (current, total) => {
+          progress.style.width = `${current / total * 100}%`;
+          prompt.inputNode.value = getString("ui-migration-progress", { args: { current, total } });
+        });
         prompt.inputNode.value = "";
         prompt.exit();
-        prompt.showTip(getString("prompt-migration-complete", {
-          args: {
-            count: ids.length,
-            hours: (totalTime / 60 / 60).toFixed(2)
-          }
-        }));
+        prompt.showTip(getString("prompt-migration-result", { args: result }));
       }
     }, {
       id: `${config.addonRef}-prompt-tags`,

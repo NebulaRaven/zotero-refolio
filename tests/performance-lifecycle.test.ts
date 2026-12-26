@@ -151,7 +151,7 @@ test('local storage reads create no entries, so asking about an item never persi
 test('empty entries of a loaded storage file are dropped and stored values read back unchanged', async () => {
   const writes: string[] = [];
   const reading = { page: 2, data: { 0: 40 } };
-  const ctx = await load({ window: timers(), IOUtils: { exists: async () => false }, PathUtils: { joinRelative: (dir, name) => `${dir}/${name}` },
+  const ctx = await load({ window: timers(), IOUtils: { exists: async path => path === 'data/fixture.json' }, PathUtils: { isAbsolute: () => false, joinRelative: (dir, name) => `${dir}/${name}` },
     Zotero: { DataDirectory: { dir: 'data' }, Promise: { defer: deferred },
       File: { getContentsAsync: async () => JSON.stringify({ A: {}, B: { readingTime: reading }, C: {} }), putContentsAsync: async (_file, text) => { writes.push(text); } } },
     getPref: () => true, ztoolkit: { log() {} } }, 'upstream/platform/persistence/storage.ts');
@@ -383,15 +383,15 @@ test('TLDR edits save on change to the bound item and discard late results after
 
 test('reading timers do not overlap and ignore a reader replaced while lookup is pending', async () => {
   let callback, calls = 0, writes = 0;
-  const pending = deferred(); const original = { _item: { parentItem: { key: 'A' } } };
+  const pending = deferred(); const original = { _item: { parentItem: { key: 'A' } }, get _initPromise() { calls++; return pending.promise; } };
   let selected = original;
   const ctx = await load({ window: { setInterval(fn) { callback = fn; return 1; }, clearInterval() {}, addEventListener() {}, removeEventListener() {} },
-    getPref: () => 20, isReadingProgressRecordingEnabled: () => true, LruCache: class extends Map { constructor() { super(); } }, Zotero_Tabs: { selectedID: 'reader' },
+    getPref: () => 20, isReadingProgressRecordingEnabled: () => true, Zotero_Tabs: { selectedID: 'reader' },
     registerNotify: () => () => {},
-    Zotero: { Reader: { getByTabID: () => selected } }, addon: { api: { storage: { set: () => writes++ } } },
-    ztoolkit: { Reader: { getReader() { calls++; return pending.promise; } }, log: assert.fail } }, 'upstream/features/reader/record.ts');
+    Zotero: { Reader: { getByTabID: () => selected } }, addon: { api: { storage: { updateReadingTime: () => writes++ } } },
+    ztoolkit: { log: assert.fail } }, 'upstream/features/reader/record.ts');
   const recorder = new ctx.Record(); const first = callback(); await callback(); assert.equal(calls, 1);
-  selected = { _item: { parentItem: { key: 'B' } } }; pending.resolve(original); await first;
+  selected = { _item: { parentItem: { key: 'B' } }, _initPromise: Promise.resolve() }; pending.resolve(original); await first;
   assert.equal(writes, 0); recorder.destroy();
 });
 
@@ -401,6 +401,7 @@ function readingTimeStorage() {
   const total = (value: { data: Record<string, number> }) => Object.values(value.data).reduce((sum, seconds) => sum + seconds, 0);
   return { writes,
     get(item: { key: string }) { const text = stored.get(item.key); return text === undefined ? undefined : JSON.parse(text); },
+    updateReadingTime(item: { key: string }, update) { return this.set(item, 'readingTime', update(this.get(item))); },
     async set(item: { key: string }, _key: string, value: { data: Record<string, number> }) { stored.set(item.key, JSON.stringify(value)); writes.push([item.key, total(value)]); } };
 }
 
@@ -416,7 +417,7 @@ async function recorderFixture(storage: object, log: (message: string, error: un
   Date: { now: () => now }, getPref: () => 20, isReadingProgressRecordingEnabled: () => true, Zotero_Tabs: tabs,
   registerNotify: (types, callback) => { assert.deepEqual([...types], ['tab']); tabNotify = callback; return () => { unregistered++; }; },
   Zotero: { Reader: { getByTabID: id => readers[id] } }, addon: { api: { storage } },
-  ztoolkit: { Reader: { getReader: async () => readers[tabs.selectedID] }, log } }, 'upstream/utils/lruCache.ts', 'upstream/features/reader/record.ts');
+  ztoolkit: { log } }, 'upstream/features/reader/record.ts');
   const recorder = new ctx.Record();
   const read = async (seconds: number) => {
     for (let elapsed = 0; elapsed < seconds; elapsed += 20) {
@@ -493,6 +494,103 @@ test('reading time added while an earlier save is still being written is saved l
   slow.resolve(); await saving;
   await recorder.destroy();
   assert.deepEqual(storage.writes, [['A', 40], ['A', 60]]);
+});
+
+test('a timer saving while migration creates a note adds its seconds to the imported total', async () => {
+  const { storage, releaseSaves, created } = await noteStorageFixture({ holdSaves: true });
+  const { recorder, read, fire } = await recorderFixture(storage);
+  const entry = { item: { key: 'A' }, record: { page: 8, data: { 0: 3600, 4: 10 } } };
+  const migrating = storage.importReadingTime([entry]);
+  await nextTurn();
+  assert.equal(created(), 1);
+  await read(20);
+  const saving = fire('deactivate');
+  await nextTurn();
+  releaseSaves();
+  assert.equal((await migrating).imported[0], entry);
+  await nextTurn();
+  releaseSaves();
+  assert.equal(await saving, true);
+  assert.equal(created(), 1);
+  const saved = storage.get(entry.item, 'readingTime');
+  assert.equal(saved.page, 8);
+  assert.deepEqual({ ...saved.data }, { 0: 3620, 4: 10 });
+  await recorder.destroy();
+});
+
+test('a timer adds to the note found by rescanning after sync changes its key in place', async () => {
+  const { storage, sync, created } = await noteStorageFixture();
+  const note = sync('A', { readingTime: { page: 2, data: { 0: 100 } } });
+  assert.equal(storage.get({ key: 'A' }, 'readingTime').data[0], 100);
+  await nextTurn();
+  note.setNote('B\n{"other":7,"readingTime":{"page":2,"data":{"0":3600}}}');
+  const { recorder, read, select } = await recorderFixture(storage);
+  select('B');
+  await read(20);
+  await recorder.destroy();
+  assert.equal(created(), 0);
+  assert.deepEqual(JSON.parse(note.note.split('\n')[1]), { other: 7, readingTime: { page: 3, data: { 0: 3620 } } });
+});
+
+test('a declined note update rolls back before the next timer and can retry its own seconds', async () => {
+  const { storage, sync } = await noteStorageFixture();
+  const note = sync('A', { readingTime: { page: 3, data: { 0: 3600 } } });
+  let attempts = 0;
+  Object.assign(note, { saveTx: async () => ++attempts > 1 });
+  const errors: unknown[] = [];
+  const left = await recorderFixture(storage, (_message, error) => errors.push(error));
+  const right = await recorderFixture(storage);
+  await left.read(40);
+  await right.read(20);
+  assert.deepEqual(await Promise.all([left.fire('deactivate'), right.fire('deactivate')]), [false, true]);
+  assert.equal(errors.length, 1);
+  assert.equal(storage.get({ key: 'A' }, 'readingTime').data[0], 3620);
+  await left.recorder.destroy();
+  await right.recorder.destroy();
+  assert.equal(storage.get({ key: 'A' }, 'readingTime').data[0], 3660);
+});
+
+test('a migration waits for both windows and closing one cannot discard the other window’s reading time', async () => {
+  const { storage } = await noteStorageFixture();
+  const blocked = deferred<void>();
+  const original = storage.createNoteItem.bind(storage);
+  storage.createNoteItem = async text => { await blocked.promise; return original(text); };
+  const imports: object[] = [];
+  storage.importReadingTime = async () => {
+    imports.push({ ...storage.get({ key: 'shared' }, 'readingTime').data });
+    return { imported: [], failed: 0 };
+  };
+  const api = { storage };
+  const reader = (pageNumber: number) => ({ _item: { parentItem: { key: 'shared' } }, _internalReader: { _lastView: {
+    _iframeWindow: { PDFViewerApplication: { pagesCount: 2, pdfViewer: { _location: { pageNumber } } } }
+  } } });
+  const readers = [reader(1), reader(2)];
+  const ctx = await load({ addon: { api }, getPref: () => 20, isReadingProgressRecordingEnabled: () => true,
+    registerNotify: () => () => {}, ztoolkit: { log: assert.fail },
+    Zotero: { Reader: { getByTabID: id => readers[id] } } },
+    'upstream/features/reader/record.ts', 'upstream/app/mainWindowFeatures.ts', 'upstream/features/workspace/prompt.ts');
+  const feature = ctx.createStandardFeatures().find(f => f.id === 'reading-time-recorder');
+  const open = selectedID => {
+    let tick, deactivate;
+    const win = { Zotero_Tabs: { selectedID }, setInterval(fn) { tick = fn; return 1; }, clearInterval() {},
+      addEventListener(type, fn) { if (type === 'deactivate') deactivate = fn; }, removeEventListener() {} };
+    const stop = feature.start({ addon: { api }, window: win });
+    return { tick: () => tick(), deactivate: () => deactivate(), stop };
+  };
+  const left = open(0), right = open(1);
+  const importLegacy = () => ctx.migrateReadingTime({ getNotes: () => [] }, () => {});
+  await left.tick(); await right.tick();
+  const saving = right.deactivate();
+  const migrating = importLegacy();
+  await nextTurn();
+  assert.deepEqual(imports, []);
+  blocked.resolve(); await saving; await migrating;
+  assert.deepEqual(imports, [{ 0: 20, 1: 20 }]);
+  await right.stop();
+  await left.tick(); await importLegacy();
+  assert.deepEqual(imports, [{ 0: 20, 1: 20 }, { 0: 40, 1: 20 }]);
+  await left.stop();
+  assert.equal(ctx.addon.api.readingRecorders, undefined);
 });
 
 test('field dragging uses one frame per burst, releases document listeners and cancels animations on cleanup', async () => {

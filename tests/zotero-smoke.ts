@@ -521,6 +521,30 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
       report.pdfPageCount = view.pagesCount;
     } finally { reader.close(); }
   });
+  await check('Explicit legacy reading import persists once while recording remains off', async () => {
+    const source = new Zotero.Item('computerProgram');
+    source.libraryID = libraryID;
+    source.setField('title', 'StylePersonal');
+    await source.saveTx({ skipSelect: true });
+    const note = new Zotero.Item('note');
+    note.libraryID = libraryID;
+    note.parentID = source.id;
+    const setTime = async (seconds: number) => {
+      note.setNote(paper.key + '\n' + JSON.stringify({ itemKey: paper.key, pageNum: 2, pageTime: { 1: seconds } }));
+      await note.saveTx({ skipSelect: true });
+    };
+    await setTime(3600);
+    const first = await api.migrateReadingTime(source, () => {});
+    assert(first.count === 1 && first.hours === '1.00' && first.failed === 0, 'A valid legacy record was not imported');
+    await setTime(15);
+    const retry = await api.migrateReadingTime(source, () => {});
+    assert(retry.count === 0 && retry.skipped === 1 && retry.hours === '0.00', 'Reimport did not skip existing reading time');
+    const storage = addon.api.storage;
+    assert(storage && 'filename' in storage, 'Missing reading data file');
+    const disk = JSON.parse(await IOUtils.readUTF8(storage.filename));
+    assert(disk[paper.key]?.['readingTime:user']?.data[1] === 3600, 'Reading time was not persisted or was overwritten');
+    assert(api.getPref('readingProgress.recordingEnabled') === false, 'Import turned on the reading timer');
+  });
   if (preferences && !preferences.closed) preferences.close();
   await check('Toolkit keyboard shortcuts fire and unregister', async () => {
     let fired = 0;

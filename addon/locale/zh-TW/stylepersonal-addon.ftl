@@ -911,3 +911,6 @@ stylepersonal-ui-swap-direction = 交換方向
 stylepersonal-ui-save = 儲存
 stylepersonal-ui-citation-saved = 已儲存引用關係。
 stylepersonal-ui-error-citation-select-two = 請選擇同一文獻庫中的兩篇不同文獻。
+stylepersonal-ui-error-storage-read = Refolio 無法讀取檔案 { $file }，已暫停寫入該檔案。請檢查存取權限後重新啟動 Zotero。
+stylepersonal-ui-error-storage-invalid = Refolio 無法解析檔案 { $file }，已暫停寫入該檔案。請修復檔案或從備份還原後重新啟動 Zotero。
+stylepersonal-prompt-migration-result = 已匯入 { $count } 筆閱讀記錄，共 { $hours } 小時。略過 { $skipped } 筆，失敗 { $failed } 筆。

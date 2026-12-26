@@ -304,7 +304,7 @@ test('stopping the reading-time recorder waits for its last save', async () => {
   assert.equal(stopped, false);
   finishSave(); await stopping;
   assert.equal(stopped, true);
-  assert.equal(addon.api.record, undefined);
+  assert.equal(addon.api.readingRecorders, undefined);
 });
 test('master disable leaves settings available without starting library or reader features', async () => {
   const started: string[] = [];
