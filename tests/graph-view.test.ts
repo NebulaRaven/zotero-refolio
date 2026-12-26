@@ -41,15 +41,19 @@ class Paper {
   getDisplayTitle() { return `Title ${this.id}`; }
   getTags() { return this.tags.map(tag => ({ tag })); }
   getCreators() { return []; }
-  getNotes() { return []; }
+  getNotes(): number[] { return []; }
 }
-async function graphFixture(rows: unknown[], prefs: Record<string, unknown> = {}) {
-  const papers = rows.filter((row): row is Paper => row instanceof Paper);
+async function graphFixture(rows: unknown[], prefs: Record<string, unknown> = {}, extra: Paper[] = []) {
+  const papers = [...rows, ...extra].filter((row): row is Paper => row instanceof Paper);
   const labelled: number[] = [], built: Paper[][] = [];
   const pane = { selected: [] as Paper[], getSortedItems: () => rows, getSelectedItems: () => pane.selected };
   const ctx = await loadGraphView({ ZoteroPane: pane, getPref: key => prefs[key],
     getFirstSelectedCollection: () => undefined, getFirstSelectedLibraryID: () => 1,
-    Zotero: { Item: Paper, Items: { get: id => papers.find(paper => paper.id === id) } } });
+    Zotero: { Item: Paper, Items: {
+      get: id => papers.find(paper => paper.id === id),
+      getAsync: async ids => papers.filter(paper => ids.includes(paper.id)),
+      getByLibraryAndKey: (libraryID, key) => papers.find(paper => paper.libraryID === libraryID && paper.key === key)
+    } } });
   const view = Object.create(ctx.GraphView.prototype);
   Object.assign(view, { active: true, cleanups: [], mode: 'tag',
     getItemDisplayText: item => { labelled.push(item.id); return `Paper ${item.id}`; } });
@@ -71,6 +75,72 @@ test('the graph labels only papers that survive the filter and skips trash rows 
   assert.equal(graph.nodes['tag:x'].label, 'x');
   f.view.mode = 'note';
   assert.deepEqual({ ...(await f.view.getGraph()).nodes }, {});
+});
+
+class Note extends Paper {
+  declare parentItem?: Paper;
+  declare links: number[];
+  constructor(id: number, tags: string[], parentItem?: Paper, links: number[] = []) {
+    super(id, '', tags);
+    this.itemType = 'note';
+    this.parentItem = parentItem;
+    this.links = links;
+  }
+  isRegularItem() { return false; }
+  getNote() { return this.links.map(id => '<a href="zotero://note/u/KEY' + id + '/">Link</a>').join(''); }
+}
+
+test('numeric note tags have distinct nodes and never create a directed note link', async () => {
+  const first = new Note(2024, []), second = new Note(2, ['2024']);
+  for (const items of [[first, second], [second, first]]) {
+    const { view } = await graphFixture(items, { 'graphView.scope': 'all' });
+    view.mode = 'note';
+    const { nodes } = await view.getGraph();
+    assert.deepEqual(Object.keys(nodes[2024].links), []);
+    assert.equal(nodes['tag:2024'].label, '2024');
+    assert.deepEqual(Object.keys(nodes['tag:2024'].links), ['2']);
+  }
+});
+
+test('note tags named after object properties remain selectable by their original labels', async () => {
+  const tags = ['constructor', 'toString', '__proto__', 'tag:2'];
+  const { view } = await graphFixture([new Note(1, tags, undefined, [2]), new Note(2, [])], { 'graphView.scope': 'all' });
+  view.mode = 'note';
+  const { nodes } = await view.getGraph();
+  assert.deepEqual(Object.keys(nodes[1].links), ['2']);
+  for (const tag of tags) {
+    assert.equal(nodes['tag:' + tag].label, tag);
+    assert.deepEqual(Object.keys(nodes['tag:' + tag].links), ['1']);
+  }
+});
+
+test('note ranges use parent publication years even when the parent row is collapsed', async () => {
+  const older = new Paper(1, '2019', []), newer = new Paper(2, '2024-03-15', []);
+  older.getNotes = () => [10];
+  newer.getNotes = () => [20, 21];
+  const old = new Note(10, ['old', 'shared'], older);
+  const recent = new Note(20, ['shared', '2024'], newer, [10, 21]);
+  const other = new Note(21, [], newer);
+  const standalone = new Note(30, ['undated']);
+  const prefs = { 'graphView.minYear': '2024', 'graphView.maxYear': '2024', 'graphView.scope': 'selected' };
+  const { view, pane } = await graphFixture([older, newer, standalone], prefs, [old, recent, other]);
+  view.mode = 'note';
+  pane.selected = [newer];
+  const selected = await view.getGraph();
+  assert.deepEqual(Object.keys(selected.nodes).sort(), ['20', '21', 'tag:2024', 'tag:shared']);
+  assert.equal(selected.nodes[20].year, 2024);
+  assert.deepEqual(Object.keys(selected.nodes[20].links), ['21']);
+  assert.deepEqual(Object.keys(selected.nodes['tag:shared'].links), ['20']);
+  pane.selected = [older];
+  assert.deepEqual(Object.keys((await view.getGraph(true)).nodes), []);
+  prefs['graphView.scope'] = 'all';
+  assert.deepEqual(Object.keys((await view.getGraph(true)).nodes).sort(), Object.keys(selected.nodes).sort());
+  prefs['graphView.minYear'] = '';
+  prefs['graphView.maxYear'] = '';
+  const all = await view.getGraph(true);
+  assert.equal(all.nodes[30].year, null);
+  assert.deepEqual(Object.keys(all.nodes[20].links), ['10', '21']);
+  assert.deepEqual(Object.keys(all.nodes['tag:shared'].links), ['10', '20']);
 });
 
 async function liveGraph(rows: Paper[]) {

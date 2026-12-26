@@ -100,8 +100,8 @@ function neighbourhood(graph: GraphData, min: number | null, max: number | null)
   const source = graph.nodes;
   const adjacent = new Map<string, Set<string>>();
   for (const id of Object.keys(source)) {
-    const { year, hub } = source[id];
-    if (hub || (min === null && max === null) || (typeof year === "number" && Number.isInteger(year)
+    const { year, hub, type } = source[id];
+    if (hub || type === "tag" || (min === null && max === null) || (typeof year === "number" && Number.isInteger(year)
       && (min === null || year >= min) && (max === null || year <= max))) adjacent.set(id, new Set());
   }
   for (const [id, neighbours] of adjacent) for (const other of Object.keys(source[id].links || {})) {
@@ -147,11 +147,13 @@ export function spFilterGraph(graph: GraphData, seeds: NodeID[], { scope = "sele
       frontier = next;
     }
   }
-  // A hub joins nothing unless at least two of its papers remain.
-  for (const id of visible) if (source[id].hub) {
-    let papers = 0;
-    for (const other of adjacent.get(id)!) if (!source[other].hub && visible.has(other)) papers++;
-    if (papers < 2) visible.delete(id);
+  // Shared hubs need two visible papers. A note tag belongs to each individual note.
+  for (const id of visible) if (source[id].type === "tag" || source[id].hub) {
+    let needed = source[id].hub ? 2 : 1;
+    for (const other of adjacent.get(id)!) {
+      if (visible.has(other) && !source[other].hub && --needed === 0) break;
+    }
+    if (needed) visible.delete(id);
   }
   if (hideIsolated) for (const id of [...visible]) {
     if (![...adjacent.get(id)!].some(other => visible.has(other))) visible.delete(id);

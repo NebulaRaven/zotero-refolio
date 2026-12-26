@@ -525,6 +525,39 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
     handle.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
     assert(parseInt(api.getPref('graphView.height')) === height + 20, 'Keyboard graph resizing did not persist');
   });
+  await check('Note graphs separate tags from item IDs and use parent publication years', async () => {
+    const mode = api.getPref('graphView.mode'), year = api.getPref('graphView.minYear');
+    const scope = api.getPref('graphView.scope');
+    const ids = () => new Set(graphFrame()!.contentWindow.renderer!.nodes.map(node => String(node.id)));
+    const older = new Zotero.Item('note'), newer = new Zotero.Item('note');
+    older.libraryID = newer.libraryID = libraryID;
+    older.parentID = target.id;
+    older.setNote('<p>Older article</p>');
+    await older.saveTx({ skipSelect: true });
+    newer.parentID = paper.id;
+    newer.setNote('<p>Newer article</p>');
+    newer.addTag(String(older.id));
+    newer.addTag('constructor');
+    await newer.saveTx({ skipSelect: true });
+    try {
+      api.setPref('graphView.scope', 'all');
+      api.setPref('graphView.mode', 'note');
+      await addon.api.refreshGraphView!();
+      const all = ids();
+      assert(all.has(String(older.id)) && all.has(String(newer.id)), 'Missing child notes');
+      assert(all.has('tag:' + older.id) && all.has('tag:constructor'), 'Missing or colliding tag nodes');
+      api.setPref('graphView.minYear', '2024');
+      await addon.api.refreshGraphView!();
+      const filtered = ids();
+      assert(!filtered.has(String(older.id)) && filtered.has(String(newer.id)) && filtered.has('tag:' + older.id),
+        'Filtering by parent year lost the newer note or its tag');
+    } finally {
+      api.setPref('graphView.mode', mode);
+      api.setPref('graphView.minYear', year);
+      api.setPref('graphView.scope', scope);
+      await addon.api.refreshGraphView!();
+    }
+  });
   await check('Manual genealogy supports add, delete and undo in the native panel', async () => {
     const before = api.getPref('genealogy.manualData');
     const container = mainDocument.querySelector<HTMLElement>('#graph')!;

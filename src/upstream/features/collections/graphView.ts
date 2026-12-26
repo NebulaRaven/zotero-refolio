@@ -278,7 +278,10 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
         minYear: getPref("graphView.minYear") || "", maxYear: getPref("graphView.maxYear") || "",
         hideIsolated: Boolean(getPref("graphView.hideIsolated"))
       };
-      const seeds = (this.libraryView?.itemsView ?? ZoteroPane).getSelectedItems().map(item => item.id);
+      const selected = (this.libraryView?.itemsView ?? ZoteroPane).getSelectedItems();
+      const seeds = mode === "note" && options.scope === "selected"
+        ? selected.flatMap(item => item.isRegularItem?.() ? item.getNotes() : [item.id])
+        : selected.map(item => item.id);
       const graph = spFilterGraph(raw, seeds, options);
       // Labels are only needed for what is drawn; the filtered nodes are copies, so the raw graph keeps none.
       for (const [id, node] of Object.entries(graph.nodes)) {
@@ -289,7 +292,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
         node.fullLabel = item.getDisplayTitle?.() || item.getField("title") || node.label;
       }
       graph.totalNodes = raw.totalNodes;
-      graph.noSelection = options.scope === "selected" && !seeds.length;
+      graph.noSelection = options.scope === "selected" && !selected.length;
       graph.yearFiltered = Boolean(options.minYear || options.maxYear);
       return graph;
     }
@@ -307,7 +310,9 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
         const item = Zotero.Items.get(Number(id));
         if (!item) continue;
         let date = "";
-        try { date = item.getField("date") || ""; } catch {}
+        // A child note belongs to the publication year of its paper, not the year it was written.
+        const publication = mode === "note" ? item.parentItem || item : item;
+        try { date = publication.getField("date") || ""; } catch {}
         const year = String(date).match(/\b(\d{4})\b/);
         node.year = year ? Number(year[1]) : null;
       }
@@ -324,41 +329,29 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       this.rawGraph = undefined;
       this.rawGraphVersion = (this.rawGraphVersion || 0) + 1;
     }
-    getGraphByNoteLink(items) {
-      const noteItems = items.filter(item => item.itemType == "note");
-      items.filter(item => item.itemType != "note").forEach(item => {
-        item.getNotes().forEach(async id => {
-          try {
-            noteItems.push(Zotero.Items.get(id));
-          } catch {}
-        });
-      });
-      const nodes = {};
-      const graph = {
-        nodes
-      };
-      noteItems.forEach((noteItem, i) => {
-        const id = noteItem.id;
-        nodes[id] = {
-          links: {},
-          type: "item"
-        };
-        noteItem.getNote().match(/zotero:\/\/note\/u\/\w+/g)?.forEach(s => {
-          const noteKey = s.split("/").slice(-1)[0];
-          if (noteKey == noteItem.key) {
-            return;
-          }
-          const linkedNoteItem = Zotero.Items.getByLibraryAndKey(noteItem.libraryID, noteKey);
-          if (linkedNoteItem && !linkedNoteItem.deleted) nodes[id].links[linkedNoteItem.id] = true;
-        });
-        noteItem.getTags().forEach(tag => {
-          (nodes[tag.tag] ??= {
-            links: {},
-            type: "tag"
-          }).links[id] = true;
-        });
-      });
-      return graph;
+    async getGraphByNoteLink(items: Zotero.Item[]): Promise<GraphData> {
+      const ids = new Set<number>();
+      for (const item of items) {
+        if (item.itemType === "note") ids.add(item.id);
+        else if (item.isRegularItem()) for (const id of item.getNotes()) ids.add(id);
+      }
+      const nodes: GraphData["nodes"] = {};
+      if (!ids.size) return { nodes };
+      const notes = await Zotero.Items.getAsync([...ids]);
+      for (const note of notes) {
+        const links: Record<string, boolean> = {};
+        nodes[note.id] = { links, type: "item" };
+        for (const [, key] of note.getNote().matchAll(/zotero:\/\/note\/u\/(\w+)/g)) {
+          if (key === note.key) continue;
+          const target = Zotero.Items.getByLibraryAndKey(note.libraryID, key);
+          if (target && !target.deleted && ids.has(target.id)) links[target.id] = true;
+        }
+        for (const { tag } of note.getTags()) {
+          const tagNode = nodes[`tag:${tag}`] ??= { links: {}, type: "tag", label: tag };
+          tagNode.links[note.id] = true;
+        }
+      }
+      return { nodes };
     }
     getGraphByAuthorLink(items: Zotero.Item[]) {
       return spSharedGraph(items.filter(item => item.isRegularItem?.()), item => item.getCreators().map(person =>

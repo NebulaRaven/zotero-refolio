@@ -61,13 +61,14 @@ test('a shared tag hub does not spend a depth level, so papers sharing a tag are
 test('year bounds keep shared hubs, which then need two visible papers before isolation is judged', () => {
   const raw = sharedGraph([{ id: 1, year: 2020, tags: ['x'] }, { id: 2, year: 2010, tags: ['x'] },
     { id: 3, year: 2020, tags: ['y'] }, { id: 4, year: 2021, tags: ['y'] }, { id: 5, year: null, tags: ['y'] }]);
-  // A note-mode tag node carries no hub flag and keeps the year rule of ordinary nodes.
-  raw.nodes.note = { type: 'tag', links: { 3: true } };
+  raw.nodes.note = { type: 'tag', links: { 3: true, 5: true } };
+  raw.nodes.orphan = { type: 'tag', links: { 5: true } };
   const filtered = spFilterGraph(raw, [], { scope: 'all', minYear: 2015 });
-  assert.deepEqual(Object.keys(filtered.nodes).sort(), ['1', '3', '4', 'tag:y']);
+  assert.deepEqual(Object.keys(filtered.nodes).sort(), ['1', '3', '4', 'note', 'tag:y']);
+  assert.deepEqual(filtered.nodes.note.links, { 3: true });
   assert.deepEqual(filtered.nodes['tag:y'].links, { 3: true, 4: true });
   const isolated = spFilterGraph(raw, [], { scope: 'all', minYear: 2015, hideIsolated: true });
-  assert.deepEqual(Object.keys(isolated.nodes).sort(), ['3', '4', 'tag:y']);
+  assert.deepEqual(Object.keys(isolated.nodes).sort(), ['3', '4', 'note', 'tag:y']);
   assert.deepEqual(Object.keys(spFilterGraph(raw, [1], { minYear: 2015, hideIsolated: true }).nodes), []);
 });
 test('3000 papers sharing one tag produce links linear in the papers', () => {
