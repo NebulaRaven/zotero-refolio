@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18" role="img" aria-labelledby="title">
+  <title id="title">Refolio</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      .letter { fill: #FFC3B9; }
+      .fold { fill: #CE7554; }
+    }
+  </style>
+  <path fill="#842E3B" d="M1.2 6.2C3 2.9 5.3 1.2 7.2 2.1C8.7 2.8 8.3 4.4 7.6 7Q12 1 17.7 2C15.4 3 16.9 7 12.1 7Q10.5 6 9.1 8.25Q7.35 10.7 6.8 15.35Q5 16.5 2.4 16.5C3.7 11 5.3 5.9 4.5 5Q3.9 4.6 2.1 7Z" class="letter"/>
+  <path fill="#D78254" d="M9.1 8.25C12 3.6 15.2 3.8 12.1 7Q10.5 6 9.1 8.25Z" class="fold"/>
+</svg>

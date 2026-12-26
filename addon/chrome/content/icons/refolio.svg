@@ -1,7 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#17625A"/>
-  <g transform="translate(8.32 7.58) scale(0.74)">
-    <path d="M28 30h12l10 24v6l-6-4-6 4v-6Z" fill="#F2A93B"/>
-    <path d="M14 10a4 4 0 0 1 4-4h16a15 15 0 0 1 0 30h-8v18a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4ZM26 15h7a6 6 0 0 1 0 12h-7Z" fill="#FBF6EC" fill-rule="evenodd"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">Refolio</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      .letter { fill: #FFC3B9; }
+      .fold { fill: #CE7554; }
+    }
+  </style>
+  <path fill="#842E3B" d="M8 52C25 22 44 10 55 18C65 25 59 46 54 59C74 27 99 7 122 18C108 22 114 53 86 50C79 45 72 48 66 56C56 71 50 87 46 106Q33 115 17 114C26 85 40 39 34 37C28 35 17 50 13 56Z" class="letter"/>
+  <path fill="#D78254" d="M66 56C88 29 104 31 86 50C79 45 72 48 66 56Z" class="fold"/>
 </svg>

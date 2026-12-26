@@ -187,7 +187,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       if (!this.active || !addon.data.alive) {
         return;
       }
-      const refolioIcon = `chrome://${config.addonRef}/content/icons/refolio.svg`;
+      const refolioIcon = `chrome://${config.addonRef}/content/icons/refolio-toolbar.svg`;
       const regularItems = (context: { items?: Zotero.Item[] }) => (context.items ?? []).filter(item => item.isRegularItem());
       this.trackCleanup(await startItemTreeContributions([{
         id: "menu:style",

@@ -213,7 +213,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
           namespace: "xul",
           tag: "image",
           styles: {
-            listStyleImage: `url(chrome://${config.addonRef}/content/icons/refolio.svg)`,
+            listStyleImage: `url(chrome://${config.addonRef}/content/icons/refolio-toolbar.svg)`,
             width: "18px",
             height: "18px"
           }
