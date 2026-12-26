@@ -32,13 +32,13 @@
       return [value];
     }
   }
-  export function getFirstSelectedLibraryID(host = defaultSelectionHost()) {
+  export function getFirstSelectedLibraryID(host: _ZoteroTypes.ZoteroPane | _ZoteroTypes.CollectionTree | undefined = defaultSelectionHost()) {
     return selectionValues(host, "getSelectedLibraryIDs")[0];
   }
-  export function getFirstSelectedCollection(host = defaultSelectionHost()) {
+  export function getFirstSelectedCollection(host: _ZoteroTypes.ZoteroPane | _ZoteroTypes.CollectionTree | undefined = defaultSelectionHost()) {
     return selectionValues(host, "getSelectedCollections", false)[0];
   }
-  export function getFirstSelectedCollectionID(host = defaultSelectionHost()) {
+  export function getFirstSelectedCollectionID(host: _ZoteroTypes.ZoteroPane | _ZoteroTypes.CollectionTree | undefined = defaultSelectionHost()) {
     return selectionValues(host, "getSelectedCollections", true)[0];
   }
   export function getFirstSelectedCollectionOrSearch(host) {

@@ -63,12 +63,13 @@ test('graph removes selection listeners from the original view after the host re
 test('a collapsed graph creates no renderer and concurrent opening shares one initialization', async () => {
   let loads = 0; const ready = deferred<void>();
   const element = () => ({ style: {}, append() {}, insertBefore() {}, setAttribute() { loads++; } });
-  const ctx = await load({ document: { querySelectorAll: () => [], querySelector: () => element() },
+  const owner = { document: { querySelector: () => element() } };
+  const ctx = await load({
     getPref: key => key === 'graphView.enable' ? false : '300px', config: { addonRef: 'stylepersonal' },
     ztoolkit: { UI: { createElement: (_doc, tag, options) => ({ ...element(), style: options.styles || {} }) } },
     spElement: element, spBuildGraphControls() {}, spMakeGraphResizable() {} }, 'upstream/features/collections/graphView.ts');
   const view = Object.create(ctx.GraphView.prototype);
-  Object.assign(view, { active: true, getTheme: () => 'light', setTheme() {}, initIFrame: () => ready.promise });
+  Object.assign(view, { owner, active: true, getTheme: () => 'light', setTheme() {}, initIFrame: () => ready.promise });
   await view.createContainer(); assert.equal(loads, 0);
   const first = view.ensureRenderer(); const second = view.ensureRenderer();
   assert.equal(first, second); assert.equal(loads, 1);

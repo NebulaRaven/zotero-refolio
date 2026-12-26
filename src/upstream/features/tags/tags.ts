@@ -92,7 +92,9 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
       this.timers.clear();
     }
 
-    constructor(containerID = "zotero-tag-selector", onSelect: ((textTag: string) => void) | undefined = undefined) {
+    declare libraryView: _ZoteroTypes.LibraryView | undefined;
+    constructor(containerID = "zotero-tag-selector", onSelect: ((textTag: string) => void) | undefined = undefined, libraryView?: _ZoteroTypes.LibraryView) {
+      this.libraryView = libraryView;
       this.active = true;
       this.cleanups = [];
       this.linkSymbol = "/";
@@ -160,7 +162,8 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
       const c = new ColorRNA_default(this.props.color.select);
       const displayAllTags = Zotero.Prefs.get("tagSelector.displayAllTags");
       const [red, green, blue] = c.rgb();
-      const styles = ztoolkit.UI.createElement(document, "style", {
+      const doc = this.libraryView?.ownerDocument ?? document;
+      const styles = ztoolkit.UI.createElement(doc, "style", {
         namespace: "html",
         id: `${this.containerID}-nested-tags-style`,
         properties: {
@@ -204,14 +207,14 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
             color: white;
             background-color: rgba(${red}, ${green}, ${blue}, .9);
           }
-          #zotero-tag-selector {
+          :is(#zotero-tag-selector, .zotero-tag-selector) {
             display: flex;
             flex-direction: column;
             align-items: center;
 
           }
           
-          #zotero-tag-selector .tag-selector-list  {
+          :is(#zotero-tag-selector, .zotero-tag-selector) .tag-selector-list  {
             height: auto !important;
           }
           .nested-search-box .icon {
@@ -230,13 +233,13 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
         `
         }
       });
-      document.documentElement.appendChild(styles);
+      doc.documentElement.appendChild(styles);
       this.cleanups.push(() => styles.remove());
       if (this.onSelect) {
         return;
       }
       const filterItems = async (items: Zotero.Item[], row: Zotero.CollectionTreeRow) => {
-        if (!this.active) return items;
+        if (!this.active || (this.libraryView && !this.libraryView.getCollectionTreeRows().includes(row))) return items;
         this.collectionItems ??= items;
         const prefixes = this.getTagPrefixes();
         if (!prefixes.length) return items;
@@ -254,10 +257,11 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
       };
       // The zotero-patches feature installs the getItems patch before the nested-tags feature starts.
       this.cleanups.push(appendOwnedEntry(addon.data.patch.getItems!.data, filterItems));
-      const collectionsView = requireCollectionsView();
-      collectionsView.onSelect.addListener(addon.hooks.onCollectionSelect);
+      const collectionsView = this.libraryView?.collectionsView ?? requireCollectionsView();
+      const changed = () => addon.hooks.onCollectionSelect(this);
+      collectionsView.onSelect.addListener(changed);
       this.cleanups.push(() => {
-        collectionsView.onSelect.removeListener(addon.hooks.onCollectionSelect);
+        collectionsView.onSelect.removeListener(changed);
       });
     }
     destroy() {
@@ -307,7 +311,8 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
         return;
       }
       const generation = ++this.initGeneration;
-      this.container ??= document.querySelector<HTMLElement>("#" + this.containerID)!;
+      this.container ??= (this.libraryView ? this.libraryView.getElement(this.containerID) : document.querySelector<HTMLElement>("#" + this.containerID))!;
+      if (!this.container) return;
       const plainTags = await this.getPlainTags();
       if (!this.active || generation !== this.initGeneration) {
         return;
@@ -352,9 +357,9 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
           func = s => s.match(regex);
         }
       }
-      const collectionID = getFirstSelectedCollectionID();
+      const collectionID = getFirstSelectedCollectionID(this.libraryView?.collectionsView);
       const displayAllTags = Zotero.Prefs.get("tagSelector.displayAllTags");
-      const libraryID = getFirstSelectedLibraryID() ?? Zotero.Libraries.userLibraryID;
+      const libraryID = getFirstSelectedLibraryID(this.libraryView?.collectionsView) ?? Zotero.Libraries.userLibraryID;
       let plainTags = await getTagCounts(libraryID, collectionID && !displayAllTags ? collectionID : undefined);
       plainTags = plainTags.filter(([tag]) => {
         return _Tags.getTagMatch(tag);
@@ -445,7 +450,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
       }
       if (!sortedItems) {
         const viewIDs = new Set();
-        for (const item of ZoteroPane.getSortedItems()) {
+        for (const item of (this.libraryView?.itemsView ?? ZoteroPane).getSortedItems()) {
           viewIDs.add(item.id);
         }
         sortedItems = this.collectionItems.filter(item => viewIDs.has(item.id) || viewIDs.has(item.parentID));
@@ -527,7 +532,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
           listener: async () => {
             this.searchText = "";
             this.clearSelect();
-            await requireItemsView().refreshAndMaintainSelection();
+            await (this.libraryView?.itemsView ?? requireItemsView()).refreshAndMaintainSelection();
             this.updateTagsIn();
             await this.init(true);
           }
@@ -863,7 +868,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
                       } else {
                         this.state[key].select = true;
                       }
-                      await requireItemsView().refreshAndMaintainSelection();
+                      await (this.libraryView?.itemsView ?? requireItemsView()).refreshAndMaintainSelection();
                     }
                   }
                 }, {
@@ -875,7 +880,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
                       const [plainTag, index] = JSON.parse(children[tag].id);
                       const orignalTagName = plainTag[0] + plainTag.slice(1).split("/").slice(0, index + 1).join("/");
                       const orignalEndTagName = orignalTagName.split("/").slice(-1)[0];
-                      const libraryID = getFirstSelectedLibraryID() ?? Zotero.Libraries.userLibraryID;
+                      const libraryID = getFirstSelectedLibraryID(this.libraryView?.collectionsView) ?? Zotero.Libraries.userLibraryID;
                       const matchedTags = (await Zotero.Tags.getAll(libraryID)).map(entry => entry.tag).filter(name => spTagWithin(name, orignalTagName, this.linkSymbol));
                       buildMenuPopup({
                         x,
@@ -933,7 +938,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
                                 color: newColor
                               });
                             }
-                            await requireItemsView().refreshAndMaintainSelection();
+                            await (this.libraryView?.itemsView ?? requireItemsView()).refreshAndMaintainSelection();
                           }
                         }]
                       }, {
@@ -990,7 +995,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
                           listener: async () => {
                             this.clearSelect();
                             await this.init(true);
-                            await requireItemsView().refreshAndMaintainSelection();
+                            await (this.libraryView?.itemsView ?? requireItemsView()).refreshAndMaintainSelection();
                           }
                         }]
                       }]);
@@ -1137,19 +1142,20 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
       return sortedTags;
     }
   };
-  export async function initTags(shutdownSignal) {
+  export async function initTags(shutdownSignal, libraryView?: _ZoteroTypes.LibraryView) {
+    const pane = libraryView ?? ZoteroPane;
     await Zotero.Promise.delay(1000);
     if (shutdownSignal?.aborted || !addon.data.alive) {
       return;
     }
-    while (!shutdownSignal?.aborted && addon.data.alive && !ZoteroPane.tagSelector) {
-      ZoteroPane.toggleTagSelector();
+    while (!shutdownSignal?.aborted && addon.data.alive && !pane.tagSelector) {
+      await pane.toggleTagSelector();
       await Zotero.Promise.delay(1000);
     }
-    if (shutdownSignal?.aborted || !addon.data.alive || !ZoteroPane.tagSelector) {
+    if (shutdownSignal?.aborted || !addon.data.alive || !pane.tagSelector) {
       return;
     }
-    const tagsUI = new Tags();
+    const tagsUI = new Tags(undefined, undefined, libraryView);
     addon.api.tagsUI = tagsUI;
     let active = true;
     const timers = new Set<number>();
@@ -1174,7 +1180,8 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
     }, 1000);
     let updateTimer: number | undefined;
     let pendingItems: Zotero.Item[] = [];
-    const updateTags = (items: Zotero.Item[]) => {
+    const updateTags = (items: Zotero.Item[], row: Zotero.CollectionTreeRow) => {
+      if (libraryView && !libraryView.getCollectionTreeRows().includes(row)) return items;
       if (!active) return items;
       pendingItems = items;
       if (updateTimer !== undefined) return items;
@@ -1384,7 +1391,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
               listeners: [{
                 type: "command",
                 listener: async event => {
-                  tagSelector.collectionTreeRows = [requireCollectionsView().getRow(0)];
+                  tagSelector.collectionTreeRows = libraryRows();
                   tagSelector.setState({
                     showAutomatic: Zotero.Prefs.get("tagSelector.showAutomatic")
                   });
@@ -1460,11 +1467,12 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
         }]
       }, document.documentElement);
       tagsContainer.addEventListener("mousedown", () => {
-        ZoteroPane.tagSelector.contextTag = tagSelector.contextTag;
+        const selector = ZoteroPane.libraryView?.tagSelector ?? ZoteroPane.tagSelector;
+        if (selector) selector.contextTag = tagSelector.contextTag;
       });
       let addTo = "Item";
       let targetItems: Zotero.Item[] = [];
-      if (Zotero_Tabs.selectedID == "zotero-pane") {
+      if (Zotero_Tabs.selectedIsLibrary ?? Zotero_Tabs.selectedID === "zotero-pane") {
         const selectedItems = ZoteroPane.getSelectedItems();
         if (selectedItems?.length > 0) {
           addTo = "Item";
@@ -1473,34 +1481,32 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
           }
         }
       } else {
-        // A tab other than the library is taken to be a reader here; the branches below use it without checking.
-        const reader = Zotero.Reader.getByTabID(Zotero_Tabs.selectedID)!;
-        const src = (document.activeElement as HTMLIFrameElement)?.src || "";
-        if (src.includes("reader")) {
+        const reader = Zotero.Reader.getByTabID(Zotero_Tabs.selectedID);
+        const frame = document.activeElement as HTMLIFrameElement | null;
+        const src = frame?.src || "";
+        const editor = src.includes("editor") && Zotero.Notes._editorInstances.find(instance => instance._iframeWindow === frame?.contentWindow);
+        if (editor) {
+          addTo = "Note";
+          targetItems = [editor._item];
+        } else if (!reader) {
+          this.closePopup(tagsContainer);
+          return;
+        } else if (src.includes("reader")) {
           const annoArr = await getSelectedReaderAnnotations(reader._internalReader._primaryView);
           if (annoArr.length > 0) {
             addTo = "Annotation";
             for (const anno of annoArr) {
               ztoolkit.log(anno);
               // The annotation is selected in the open reader, so its item exists.
-              targetItems.push(Zotero.Items.getByLibraryAndKey(anno.libraryID || 1, anno.id) as Zotero.Item);
+              targetItems.push(Zotero.Items.getByLibraryAndKey(anno.libraryID || reader._item.libraryID, anno.id) as Zotero.Item);
             }
           } else {
             addTo = "Attachment";
             targetItems = [reader._item];
           }
         } else if (src.includes("editor")) {
-          const noteWin = (document.activeElement as HTMLIFrameElement)?.contentWindow;
-          const editor = Zotero.Notes._editorInstances.find(instance => {
-            return instance._iframeWindow == noteWin;
-          });
-          if (editor) {
-            addTo = "Note";
-            targetItems = [editor._item];
-          } else {
-            addTo = "Attachment";
-            targetItems = [reader._item];
-          }
+          addTo = "Attachment";
+          targetItems = [reader._item];
         } else {
           addTo = "Item";
           // A standalone attachment has no parent item, so its tags go on the attachment itself.
@@ -1511,6 +1517,12 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
         tagsContainer.remove();
         return;
       }
+      const libraryID = targetItems[0]?.libraryID ?? Zotero.Libraries.userLibraryID;
+      const tree = ZoteroPane.libraryView?.collectionsView ?? ZoteroPane.libraryViews?.find(view => view.loaded)?.collectionsView ?? ZoteroPane.collectionsView;
+      const libraryRows = () => {
+        const row = tree && tree.getRowIndexByID("L" + libraryID);
+        return tree && typeof row === "number" ? [tree.getRow(row)] : [];
+      };
       tagsContainer.querySelector("#add-to").value = addTo;
       tagsContainer.querySelector(`#add-to radio[value=${addTo}]`)?.removeAttribute("disabled");
       this.addDragEvent(tagsContainer);
@@ -1542,8 +1554,8 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
       this.popupTagSelector = tagSelector;
       window.tagSelector = tagSelector;
       tagSelector.onItemViewChanged({
-        libraryID: 1,
-        collectionTreeRows: [requireCollectionsView().getRow(0)]
+        libraryID,
+        collectionTreeRows: libraryRows()
       });
       onSelect();
       if (isEnabel("tags")) {

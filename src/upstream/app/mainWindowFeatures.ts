@@ -25,9 +25,9 @@ import { FulltextTranslate } from "../features/reader/fulltextTranslate.ts";
   export var enabled = key => () => Boolean(isEnabel(key));
   export function createImmediateFeatures() {
     return [{
-      id: "tab-menu",
+      id: "tab-menu", scope: "window",
       isEnabled: enabled("tabMenu"),
-      start: () => patchTabMenu()
+      start: ({ window }) => patchTabMenu(window.document)
     }, {
       id: "tldr-pane",
       isEnabled: enabled("tldr"),
@@ -57,10 +57,10 @@ import { FulltextTranslate } from "../features/reader/fulltextTranslate.ts";
       id: "annotation-color-tags",
       start: () => addColorNameTag()
     }, {
-      id: "sidebar-toggle",
+      id: "sidebar-toggle", scope: "library",
       isEnabled: enabled("toogleSidebar"),
-      start: () => {
-        const feature = new ToggleSidebar();
+      start: ({ libraryView, window }) => {
+        const feature = new ToggleSidebar(libraryView);
         return () => feature.destroy();
       }
     }];
@@ -74,29 +74,35 @@ import { FulltextTranslate } from "../features/reader/fulltextTranslate.ts";
         return () => addTags.destroy();
       }
     }, {
-      id: "graph-view",
+      id: "graph-view", scope: "library",
       isEnabled: enabled("graphView"),
-      start: () => {
-        const graphView = new GraphView();
+      start: ({ libraryView, window }) => {
+        const graphView = new GraphView(libraryView, window);
         return () => graphView.destroy();
       }
     }, {
-      id: "toolbar-buttons",
-      start: () => registerAllButtons()
+      id: "toolbar-buttons", scope: "window",
+      start: ({ window }) => registerAllButtons(window.document)
     }, {
       id: "item-activity",
       start: () => registerNotify(["tab"], handleItemActivity)
     }, {
-      id: "zotero-patches",
-      start: () => patchAll()
+      id: "zotero-patches", scope: "library",
+      start: ({ libraryView, window }) => patchAll(libraryView?.itemsView, window)
     }, {
       id: "storage",
       start: () => initStorage()
     }, {
-      id: "item-tree",
-      start: context => startDeferredItemTree(context, new ItemTree(), reportFeatureFailure)
+      id: "item-tree", scope: "columns",
+      start: context => {
+        context.itemTree = new ItemTree();
+        return startDeferredItemTree(context, context.itemTree, reportFeatureFailure);
+      }
     }, {
-      id: "reading-time-recorder",
+      id: "item-tree-view", scope: "library",
+      start: ({ itemTree, window, libraryView }) => itemTree?.attachView(libraryView?.itemsView ?? window.ZoteroPane.itemsView, window)
+    }, {
+      id: "reading-time-recorder", scope: "window",
       isEnabled: () => Boolean(getPref("readingProgress.recordingEnabled")),
       start: ({ addon, window }) => {
         const record = new Record(window);
@@ -113,7 +119,7 @@ import { FulltextTranslate } from "../features/reader/fulltextTranslate.ts";
         };
       }
     }, {
-      id: "custom-style",
+      id: "custom-style", scope: "window",
       start: ({
         window
       }) => addStyle(window.document)
@@ -121,19 +127,19 @@ import { FulltextTranslate } from "../features/reader/fulltextTranslate.ts";
   }
   export function createFinalFeatures(shutdownSignal) {
     return [{
-      id: "nested-tags",
+      id: "nested-tags", scope: "library",
       isEnabled: enabled("tags"),
-      start: () => initTags(shutdownSignal)
+      start: ({ libraryView }) => initTags(shutdownSignal, libraryView)
     }, {
-      id: "view-manager",
+      id: "view-manager", scope: "library",
       isEnabled: enabled("viewManager"),
-      start: () => {
-        const viewManager = new ViewManager();
+      start: ({ libraryView, window }) => {
+        const viewManager = new ViewManager(libraryView);
         return () => viewManager.destroy();
       }
     }, {
-      id: "collection-tree",
-      start: () => initCollectionTree()
+      id: "collection-tree", scope: "library",
+      start: ({ libraryView }) => initCollectionTree(libraryView)
     }, {
       id: "commands",
       isEnabled: enabled("commands"),

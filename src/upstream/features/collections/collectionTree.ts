@@ -33,14 +33,13 @@ import { spRegisterMenu } from "../../../app/menus.ts";
       }
     }
   }
-  export async function collectionItemCount() {
-    const collectionsView = requireCollectionsView();
+  export async function collectionItemCount(collectionsView = requireCollectionsView(), owner = window) {
     await waitForCollectionsViewReady(collectionsView);
     const patchHost = collectionsView;
     const renderedRows = new Set<HTMLElement>();
     const animationFrames = new Set<number>();
     const scheduleFrame = callback => {
-      const frame = window.requestAnimationFrame(() => {
+      const frame = owner.requestAnimationFrame(() => {
         animationFrames.delete(frame);
         callback();
       });
@@ -147,7 +146,7 @@ import { spRegisterMenu } from "../../../app/menus.ts";
       onInstall: () => refreshCollectionsViewRenderer(collectionsView),
       onCleanup: () => {
         for (const frame of animationFrames) {
-          window.cancelAnimationFrame(frame);
+          owner.cancelAnimationFrame(frame);
         }
         animationFrames.clear();
         for (const div of renderedRows) {
@@ -230,8 +229,11 @@ import { spRegisterMenu } from "../../../app/menus.ts";
   export function refreshCollectionTree() {
     refreshCollectionsViewRenderer(requireCollectionsView());
   }
-  export function sortCollectionItem() {
-    const cleanupPatch = patch();
+  let sortUsers = 0, restoreSort: (() => void) | undefined;
+  export function sortCollectionItem(libraryView?: _ZoteroTypes.LibraryView) {
+    const toolbar = libraryView ? libraryView.getElement("zotero-collections-toolbar") : document.querySelector("#zotero-collections-toolbar");
+    if (!restoreSort) restoreSort = patch();
+    sortUsers++;
     const sortButton = ztoolkit.UI.insertElementBefore({
       tag: "toolbarbutton",
       namespace: "xul",
@@ -240,7 +242,7 @@ import { spRegisterMenu } from "../../../app/menus.ts";
         listStyleImage: `url(chrome://${config.addonRef}/content/icons/collection-sort.svg)`,
         fill: "currentColor"
       }
-    }, document.querySelector("#zotero-collections-toolbar spacer"));
+    }, toolbar?.querySelector("spacer"));
     const onClick = event => {
       const sortBy = Object.keys(sortFunctions);
       const prefKey = `${config.addonRef}.collectionItem.sortBy`;
@@ -278,11 +280,15 @@ import { spRegisterMenu } from "../../../app/menus.ts";
       active = false;
       sortButton?.removeEventListener("click", onClick);
       sortButton?.remove();
-      cleanupPatch();
+      if (--sortUsers === 0) { restoreSort?.(); restoreSort = undefined; }
     };
   }
   export var favoritePrefKey = `${config.addonRef}.collectionItem.favoriteKeys`;
-  export async function favoriteCollections() {
+  export async function favoriteCollections(libraryView?: _ZoteroTypes.LibraryView) {
+    const root = libraryView ?? document;
+    const suffix = libraryView ? "-" + libraryView.tabID : "";
+    const id = "favorite-collections" + suffix;
+    const splitterID = "favorite-splitter" + suffix;
     let active = true;
     let refreshGeneration = 0;
     let splitterCleanup;
@@ -314,15 +320,13 @@ import { spRegisterMenu } from "../../../app/menus.ts";
       const generation = ++refreshGeneration;
       splitterCleanup?.();
       splitterCleanup = undefined;
-      const id = "favorite-collections";
-      const splitterID = "favorite-splitter";
-      document.querySelector("#" + id)?.remove();
-      document.querySelector("#" + splitterID)?.remove();
+      root.querySelector("#" + id)?.remove();
+      root.querySelector("#" + splitterID)?.remove();
       let data = JSON.parse(String(Zotero.Prefs.get(favoritePrefKey) || "[]"));
       if (data.length == 0) {
         return;
       }
-      const beforeNode = document.querySelector("#zotero-collections-tree-container");
+      const beforeNode = libraryView ? libraryView.getElement("zotero-collections-tree-container") : document.querySelector("#zotero-collections-tree-container");
       const height = getPref(`favoriteCollections.height`) || 0;
       const collapsed = getPref(`favoriteCollections.collapsed`);
       const minHeight = 25;
@@ -487,9 +491,9 @@ import { spRegisterMenu } from "../../../app/menus.ts";
               type: "click",
               listener: () => {
                 if (colData.type == "search") {
-                  requireCollectionsView().selectSearch(collection.id);
+                  (libraryView?.collectionsView ?? requireCollectionsView()).selectSearch(collection.id);
                 } else {
-                  requireCollectionsView().selectCollection(collection.id);
+                  (libraryView?.collectionsView ?? requireCollectionsView()).selectCollection(collection.id);
                 }
               }
             }, {
@@ -514,7 +518,6 @@ import { spRegisterMenu } from "../../../app/menus.ts";
                       data[index - 1] = colData;
                       data[index] = preData;
                       Zotero.Prefs.set(favoritePrefKey, JSON.stringify(data));
-                      scheduleRefresh();
                     }
                   }]
                 }, {
@@ -533,7 +536,6 @@ import { spRegisterMenu } from "../../../app/menus.ts";
                       data[index + 1] = colData;
                       data[index] = nextData;
                       Zotero.Prefs.set(favoritePrefKey, JSON.stringify(data));
-                      scheduleRefresh();
                     }
                   }]
                 }, {
@@ -548,7 +550,6 @@ import { spRegisterMenu } from "../../../app/menus.ts";
                     listener: () => {
                       data = data.filter(i => i.libraryID != colData.libraryID || i.key != colData.key);
                       Zotero.Prefs.set(favoritePrefKey, JSON.stringify(data));
-                      scheduleRefresh();
                     }
                   }]
                 }]);
@@ -564,6 +565,7 @@ import { spRegisterMenu } from "../../../app/menus.ts";
       });
     };
     await refresh();
+    const observer = Zotero.Prefs.registerObserver(favoritePrefKey, scheduleRefresh);
     const isInFavorite = () => {
       const data = JSON.parse(String(Zotero.Prefs.get(favoritePrefKey) || "[]"));
       const col = getFirstSelectedCollectionOrSearch(requireCollectionsView());
@@ -579,7 +581,6 @@ import { spRegisterMenu } from "../../../app/menus.ts";
     const updateFavorites = (change: (data: any[], col: any) => any[]) => {
       const data = JSON.parse(String(Zotero.Prefs.get(favoritePrefKey) || "[]"));
       Zotero.Prefs.set(favoritePrefKey, JSON.stringify(change(data, getSelectedCollection())));
-      scheduleRefresh();
     };
     const releaseMenu = spRegisterMenu({
       menuID: "refolio-favorite-collections-menu",
@@ -612,30 +613,31 @@ import { spRegisterMenu } from "../../../app/menus.ts";
       refreshGeneration += 1;
       splitterCleanup?.();
       splitterCleanup = undefined;
-      document.querySelector("#favorite-collections")?.remove();
-      document.querySelector("#favorite-splitter")?.remove();
+      Zotero.Prefs.unregisterObserver(observer);
+      root.querySelector("#" + id)?.remove();
+      root.querySelector("#" + splitterID)?.remove();
       releaseMenu();
     };
   }
-  export async function initCollectionTree() {
-    const collectionsView = requireCollectionsView();
+  export async function initCollectionTree(libraryView?: _ZoteroTypes.LibraryView) {
+    const collectionsView = libraryView?.collectionsView ?? requireCollectionsView();
     await waitForCollectionsViewReady(collectionsView);
     const cleanups: Array<() => void> = [];
     const collectionItemCountEnabled = Boolean(isEnabel("collectionItemCount"));
     const sortCollectionItemEnabled = Boolean(isEnabel("sortCollectionItem"));
     const treeCleanups: Array<() => void> = [];
     if (sortCollectionItemEnabled) {
-      treeCleanups.push(sortCollectionItem());
+      treeCleanups.push(sortCollectionItem(libraryView));
     }
     if (collectionItemCountEnabled) {
-      cleanups.push(await collectionItemCount());
+      cleanups.push(await collectionItemCount(collectionsView, libraryView?.ownerDocument.defaultView ?? window));
     }
     const sortBy = getPref(`collectionItem.sortBy`);
     if (sortCollectionItemEnabled && !collectionItemCountEnabled && sortBy && sortBy !== "No Sort") {
       refreshCollectionsViewRenderer(collectionsView);
     }
     if (isEnabel("favoriteCollections")) {
-      treeCleanups.push(await favoriteCollections());
+      treeCleanups.push(await favoriteCollections(libraryView));
     }
     return () => {
       for (const cleanup of [...treeCleanups, ...cleanups].reverse()) {

@@ -124,7 +124,7 @@ export function spBuildGenealogyControls(view, container) {
   view.syncGenealogyAuthors = () => {
     const old = author.value;
     const names = new Set<string>();
-    for (const item of ZoteroPane.getSelectedItems()) for (const person of item.getCreators?.() || []) {
+    for (const item of (view.libraryView?.itemsView ?? ZoteroPane).getSelectedItems()) for (const person of item.getCreators?.() || []) {
       const name = [person.firstName, person.lastName].filter(Boolean).join(" "); if (name) names.add(name);
     }
     spSelectOptions(author, [["", getString("ui-selected-authors")], ...[...names].map(name => [name, name] as [string, string])], names.has(old) ? old : "");

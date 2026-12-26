@@ -8,6 +8,7 @@ import { KeyedTaskGate } from "../../utils/keyedTaskGate.ts";
 import { replaceOwnedProperty } from "../../utils/ownedResource.ts";
 import { installItemTreeColumnResetGuard,waitForItemsViewTree } from "../../utils/zoteroPane.ts";
 import { suppressDeprecatedItemTreeColumnWarnings,unregisterItemTreeColumnIfRegistered } from "./itemTreeColumnLifecycle.ts";
+import { acquirePatch } from "../../platform/zotero/patches.ts";
 import { installItemTreeRenderPatch } from "./itemTreeRenderPatch.ts";
 import { LocalStorage } from "../../platform/persistence/storage.ts";
 import { config } from "../../config.ts";
@@ -45,7 +46,6 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
     // Cell decorations for Zotero's own columns; the row may also be a collection or search in the trash.
     declare patchRenderCell: Array<{ key: string; renderCell(cell: HTMLElement, index: number, row: Zotero.Item | Zotero.Collection | Zotero.Search | undefined): HTMLElement }>;
     declare ready: Promise<void>;
-    declare stopRenderCellPatch: (() => void) | undefined;
     declare localStorage: LocalStorage;
 
     constructor() {
@@ -59,11 +59,6 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       this.publicationUpdateGate = new KeyedTaskGate();
       this.patchRenderCell = [];
       this.ready = this.init();
-      registerColumnResizeFix(() => this.active && addon.data.alive).then(cleanup => {
-        if (cleanup) {
-          this.trackCleanup(cleanup);
-        }
-      }, error => ztoolkit.log("Failed to install item-tree resize fix", error));
       const renderCell = (item, key) => {
         try {
           const getColumnObj = () => {
@@ -137,24 +132,29 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
         this.patchRenderCell.push(patch);
       }
     }
+    attachView(itemsView: _ZoteroTypes.ItemTree, owner: Window) {
+      const prototype = owner.require("zotero/itemTree").prototype;
+      const releaseReset = installItemTreeColumnResetGuard(prototype);
+      const releaseRender = acquirePatch(prototype, "_renderCell", () => installItemTreeRenderPatch(
+        prototype, this.patchRenderCell, () => this.active && addon.data.alive,
+        error => ztoolkit.log("Failed to decorate an item-tree cell", error)));
+      let active = true;
+      const resize = registerColumnResizeFix(itemsView, owner, () => active && this.active && addon.data.alive)
+        .catch(error => { Zotero.logError(error); });
+      return async () => {
+        active = false;
+        releaseRender();
+        releaseReset();
+        const cleanup = await resize;
+        cleanup?.();
+      };
+    }
     async init() {
-      if (!this.active) {
-        return;
-      }
-      const itemTree = window.require("zotero/itemTree");
-      this.trackCleanup(installItemTreeColumnResetGuard(itemTree.prototype));
+      if (!this.active) return;
       try {
         this.trackCleanup(suppressDeprecatedItemTreeColumnWarnings(Zotero.ItemTreeManager));
       } catch (error) {
         ztoolkit.log("Failed to normalize item-tree column definitions", error);
-      }
-      const stopRenderCellPatch = installItemTreeRenderPatch(itemTree.prototype, this.patchRenderCell, () => this.active && addon.data.alive, error => ztoolkit.log("Failed to decorate an item-tree cell", error));
-      if (this.active) {
-        this.stopRenderCellPatch = stopRenderCellPatch;
-        this.trackCleanup(stopRenderCellPatch);
-      } else {
-        stopRenderCellPatch();
-        return;
       }
       this.localStorage = new LocalStorage(config.addonRef);
       addon.api.journalStorage = this.localStorage;
@@ -305,8 +305,6 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
           ztoolkit.log("Failed to clean up item-tree", error);
         }
       }
-      this.stopRenderCellPatch?.();
-      this.stopRenderCellPatch = undefined;
       this.patchRenderCell.length = 0;
     }
     async registerColumn(key, getData, renderCell) {
@@ -2212,8 +2210,8 @@ ${text}`);
     _getColumnPrefsToPersist(column: VirtualizedTableColumn): unknown;
     _storePrefs(prefs: Record<string, unknown>): void;
   }
-  export async function registerColumnResizeFix(shouldContinue = () => true) {
-    const itemsView = requireItemsView();
+  export async function registerColumnResizeFix(itemsView: _ZoteroTypes.ItemTree, owner: Window, shouldContinue = () => true) {
+    const document = owner.document;
     while (shouldContinue() && addon.data.alive && !itemsView.tree) {
       await Zotero.Promise.delay(1000);
     }
@@ -2231,7 +2229,7 @@ ${text}`);
         if (!column) {
           continue;
         }
-        const styleIndex = this._columnStyleMap[window.CSS.escape(dataKey)];
+        const styleIndex = this._columnStyleMap[owner.CSS.escape(dataKey)];
         const style = this._stylesheet.sheet.cssRules[styleIndex]?.style;
         if (!style) {
           continue;

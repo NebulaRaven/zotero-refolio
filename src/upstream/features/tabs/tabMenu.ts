@@ -2,7 +2,7 @@ import type { TabPopup } from '../../../types/ui.ts';
 import { getElements } from "../../utils/dom.ts";
 import { getString } from "../../utils/locale.ts";
   export var STYLE_TAB_MENU_ATTR = "data-stylepersonal-tab-menu";
-  export function patchTabMenu() {
+  export function patchTabMenu(document = window.document) {
     const container = document.querySelector<TabPopup>("#tab-bar-container");
     if (!container || container._tabMenuBound) {
       return () => {};

@@ -8,7 +8,9 @@ import { getElements } from "../../utils/dom.ts";
     declare cleanups: Array<() => void | Promise<void>>;
     declare destroyed: boolean;
 
-    constructor() {
+    declare libraryView: _ZoteroTypes.LibraryView | undefined;
+    constructor(libraryView?: _ZoteroTypes.LibraryView) {
+      this.libraryView = libraryView;
       this.cleanups = [];
       this.destroyed = false;
       this.init();
@@ -19,11 +21,11 @@ import { getElements } from "../../utils/dom.ts";
     }
     registerShortcuts() {
       this.cleanups.push(registerShortcut("toogleSidebar.left.shortcut", event => {
-        if (!this.destroyed && !shouldIgnoreSidebarShortcut(event)) {
+        if (!this.destroyed && (!this.libraryView || this.libraryView === ZoteroPane.libraryView) && !shouldIgnoreSidebarShortcut(event)) {
           this.toogleLeft();
         }
       }), registerShortcut("toogleSidebar.right.shortcut", event => {
-        if (!this.destroyed && !shouldIgnoreSidebarShortcut(event)) {
+        if (!this.destroyed && (!this.libraryView || this.libraryView === ZoteroPane.libraryView) && !shouldIgnoreSidebarShortcut(event)) {
           this.toogleRight();
         }
       }));
@@ -32,7 +34,7 @@ import { getElements } from "../../utils/dom.ts";
      * 注册主界面左右按钮
      */
     registerButtons() {
-      const hbox = document.querySelector("#zotero-items-toolbar");
+      const hbox = (this.libraryView ? this.libraryView.getElement("zotero-items-toolbar") : document.querySelector("#zotero-items-toolbar"));
       const firstChild = hbox?.firstElementChild;
       if (!firstChild) {
         return;
@@ -159,7 +161,7 @@ import { getElements } from "../../utils/dom.ts";
     }
     toogleLeft() {
       if (Zotero_Tabs.selectedType === "library") {
-        const splitter = document.querySelector("#zotero-collections-splitter")!;
+        const splitter = (this.libraryView ? this.libraryView.getElement("zotero-collections-splitter") : document.querySelector("#zotero-collections-splitter"))!;
         if (splitter.getAttribute("state") == "collapsed") {
           splitter.setAttribute("state", "");
         } else {
@@ -177,7 +179,7 @@ import { getElements } from "../../utils/dom.ts";
     }
     toogleRight() {
       if (Zotero_Tabs.selectedType === "library") {
-        const splitter = document.querySelector("#zotero-items-splitter")!;
+        const splitter = (this.libraryView ? this.libraryView.getElement("zotero-items-splitter") : document.querySelector("#zotero-items-splitter"))!;
         if (splitter.getAttribute("state") == "collapsed") {
           splitter.setAttribute("state", "");
           return;

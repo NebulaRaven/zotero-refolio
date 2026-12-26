@@ -43,12 +43,11 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
           this.progressElement = undefined;
           let attItem;
           try {
-            if (Zotero_Tabs.selectedID == "zotero-pane") {
+            if (Zotero_Tabs.selectedIsLibrary ?? Zotero_Tabs.selectedID === "zotero-pane") {
               const selectedItem = ZoteroPane.getSelectedItems()?.[0];
               attItem = await selectedItem?.getBestAttachment();
             } else {
-              // Another tab is taken to be a reader; anything else fails into the catch below.
-              attItem = Zotero.Reader.getByTabID(Zotero_Tabs.selectedID)!._item;
+              attItem = Zotero.Reader.getByTabID(Zotero_Tabs.selectedID)?._item;
             }
             this.ensureActive(signal);
             if (!attItem) {

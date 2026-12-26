@@ -733,6 +733,53 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
     assert(await count('unfiled') === topLevel.filter(item => !item.getCollections().length).length, 'Unfiled count differs');
     assert(await count('trash') === (await Zotero.Items.getDeleted(libraryID, true)).length, 'Trash count differs');
   });
+  if (win.ZoteroPane.libraryViews) {
+    await check('Two library tabs mount and dispose independent graph and tag panels', async () => {
+      const tabs = win.Zotero_Tabs as any;
+      const original = win.ZoteroPane.libraryView!;
+      const firstGraph = original.querySelector(".sp-graph");
+      const storage = addon.api.storage;
+      const id = tabs.addLibraryTab({ select: true });
+      try {
+        const second = await waitFor(() => win.ZoteroPane.libraryViews?.find(v => v.tabID === id && v.loaded),
+          'New library tab did not finish loading') as _ZoteroTypes.LibraryView;
+        assert(tabs.selectedIsLibrary && second !== original, 'Second tab is not a library');
+        await waitFor(() => second.itemsView.tree?._columns?.onResize?.name === 'onResize', 'Second tab column resize handler missing');
+        await waitFor(() => (second.querySelector('.sp-graph iframe') as GraphFrame | null)?.contentWindow?.renderer, 'New tab graph did not initialize');
+        assert(firstGraph?.isConnected && original.querySelector('.sp-graph') === firstGraph, 'Opening another tab removed the first graph');
+        await waitFor(() => second.getElement('zotero-tag-selector')?.querySelector('.nested-tags'), 'Second tag selector was not initialized');
+        await second.itemsView.selectItems([paper.id]);
+        await addon.api.refreshGraphView!();
+        assert(second.querySelectorAll('.sp-graph').length === 1 && original.querySelectorAll('.sp-graph').length === 1, 'Duplicate graphs');
+        assert(storage === addon.api.storage, 'Opening another tab replaced shared storage');
+      } finally {
+        tabs.select(original.tabID);
+        tabs.close(id);
+      }
+      await waitFor(() => mainDocument.querySelectorAll('.sp-graph').length === 1, 'Extra graph remained after closing the tab');
+      assert(firstGraph?.isConnected, 'Original graph was removed on tab close');
+    });
+    await check('Closing a second main window leaves the first window and shared storage alive', async () => {
+      const storage = addon.api.storage, journals = addon.api.journalStorage;
+      const other = (Zotero as any).openMainWindow();
+      try {
+        await waitFor(() => other.ZoteroPane?.libraryView?.loaded && other.document.querySelector('.sp-graph'), 'Second window graph did not load');
+        await waitFor(() => other.document.getElementById('dark-light-button'), 'Second window toolbar did not load');
+        await waitFor(() => other.document.querySelector('.sp-graph iframe')?.contentWindow?.renderer, 'Second window graph did not initialize');
+        const otherTree = other.ZoteroPane.libraryView.itemsView;
+        assert(otherTree._renderCell.name === 'patchedRenderCell', 'Second window did not register cell decorations');
+        assert(storage === addon.api.storage && journals === addon.api.journalStorage, 'A second window owns a different storage instance');
+      } finally {
+        other.close();
+        win.focus();
+      }
+      await waitFor(() => other.closed, 'Second window did not close');
+      await Zotero.Promise.delay(250);
+      assert(storage === addon.api.storage && journals === addon.api.journalStorage && !journals?.disposed, 'Closing another window disposed shared storage');
+      assert(mainDocument.querySelector('.sp-graph'), 'Closing the second window removed the first graph');
+      assert(!(addon.api.featureFailures || []).length, JSON.stringify(addon.api.featureFailures));
+    });
+  }
   await check('Reload releases graph DOM, storage and hooks without duplicates', async () => {
     const storage = addon.api.journalStorage;
     const frame = graphFrame();

@@ -24,6 +24,13 @@ async function startup({rootURI, resourceURI}: { rootURI?: string; resourceURI: 
 }
 async function onMainWindowLoad({window}: { window: _ZoteroTypes.MainWindow }) { await Zotero.StylePersonal?.hooks.onMainWindowLoad(window); }
 async function onMainWindowUnload({window}: { window: _ZoteroTypes.MainWindow }) { await Zotero.StylePersonal?.hooks.onMainWindowUnload(window); }
+type LibraryEvent = { window: _ZoteroTypes.MainWindow; libraryView: _ZoteroTypes.LibraryView };
+async function onLibraryViewLoad({ window, libraryView }: LibraryEvent) {
+  await Zotero.StylePersonal?.hooks.onLibraryViewLoad(window, libraryView);
+}
+async function onLibraryViewUnload({ window, libraryView }: LibraryEvent) {
+  await Zotero.StylePersonal?.hooks.onLibraryViewUnload(window, libraryView);
+}
 async function shutdown() {
   try { await Zotero.StylePersonal?.hooks.onShutdown(); }
   finally { chromeHandle?.destruct(); chromeHandle = null; }

@@ -46,7 +46,16 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
     declare rendererReady: Promise<void> | undefined;
     declare selectionTimer: number | undefined;
 
-    constructor() {
+    declare libraryView: _ZoteroTypes.LibraryView | undefined;
+    private owner?: Window;
+    private get ownerWindow() { return this.owner ?? window; }
+    private static readonly openViews = new Set<GraphView>();
+    private static async refreshAll() {
+      await Promise.all([...GraphView.openViews].map(view => view.refreshGraphView()));
+    }
+    constructor(libraryView?: _ZoteroTypes.LibraryView, ownerWindow = window) {
+      this.libraryView = libraryView;
+      this.owner = ownerWindow;
       this.active = true;
       this.cleanups = [];
       this.timers = new Set();
@@ -76,7 +85,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       if (getPref("function.genealogy.enable") !== false) this.modeFunction.genealogy = () => this.getGenealogyGraph?.() || { nodes: {} };
       this.mode = getPref("graphView.mode") || "citations";
       if (!this.modeFunction[this.mode]) this.mode = Object.keys(this.modeFunction)[0];
-      window.addEventListener("unload", this.onUnload, {
+      this.ownerWindow.addEventListener("unload", this.onUnload, {
         once: true
       });
       this.init().catch(error => {
@@ -84,7 +93,8 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
           ztoolkit.log("Failed to initialize graph view", error);
         }
       });
-      addon.api.refreshGraphView = this.refreshGraphView;
+      GraphView.openViews.add(this);
+      addon.api.refreshGraphView = GraphView.refreshAll;
     }
     async init() {
       this.observeLibraryChanges();
@@ -96,7 +106,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       this.observeTheme();
     }
     observeTheme() {
-      const media = this._themeMedia = window.matchMedia("(prefers-color-scheme: dark)")!;
+      const media = this._themeMedia = this.ownerWindow.matchMedia("(prefers-color-scheme: dark)")!;
       const update = () => {
         if (this.active) this.setTheme();
       };
@@ -114,13 +124,13 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
         return;
       }
       this.active = false;
-      window.removeEventListener("unload", this.onUnload);
+      this.ownerWindow.removeEventListener("unload", this.onUnload);
       for (const timer of this.timers) {
-        window.clearTimeout(timer);
+        this.ownerWindow.clearTimeout(timer);
       }
       this.timers.clear();
       for (const frame of this.animationFrames) {
-        window.cancelAnimationFrame(frame);
+        this.ownerWindow.cancelAnimationFrame(frame);
       }
       this.animationFrames.clear();
       if (this._prefObserverID != null) {
@@ -151,13 +161,14 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       this.graph = undefined;
       // Also keeps a build still running from caching its graph on the destroyed view.
       this.invalidateRawGraph();
-      if (addon.api.refreshGraphView === this.refreshGraphView) {
+      GraphView.openViews.delete(this);
+      if (!GraphView.openViews.size && addon.api.refreshGraphView === GraphView.refreshAll) {
         delete addon.api.refreshGraphView;
       }
     }
     getTheme() {
       const preference = Zotero.Prefs.get("browser.theme.toolbar-theme", true);
-      const media = this._themeMedia || window.matchMedia("(prefers-color-scheme: dark)")!;
+      const media = this._themeMedia || this.ownerWindow.matchMedia("(prefers-color-scheme: dark)")!;
       return preference === 0 ? "dark" : preference === 1 ? "light" : media.matches ? "dark" : "light";
     }
     setTheme() {
@@ -182,14 +193,14 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       this.renderer.testCSS();
     }
     registerButton() {
-      const node = document.querySelector("#zotero-tb-note-add");
+      const node = this.libraryView ? this.libraryView.getElement("zotero-tb-note-add") : document.querySelector("#zotero-tb-note-add");
       const insertionPoint = node?.nextElementSibling;
       if (!insertionPoint) {
         return;
       }
       const tbNode = ztoolkit.UI.insertElementBefore({
         tag: "toolbarbutton",
-        id: config.addonRef,
+        id: this.libraryView ? config.addonRef + "-" + this.libraryView.tabID : config.addonRef,
         classList: ["zotero-tb-button"],
         attributes: {
           tooltiptext: getString("ui-feature-graphView"),
@@ -240,9 +251,9 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       return spGetCitationGraph(items.filter(item => item.isRegularItem?.()));
     }
     async promptForCitationRelations() {
-      const libraryID = getFirstSelectedLibraryID();
-      const current = () => this.active && this.mode === "citations" && this.container?.style.display !== "none"
-        && getFirstSelectedLibraryID() === libraryID;
+      const libraryID = getFirstSelectedLibraryID(this.libraryView?.collectionsView);
+      const current = () => this.active && (!this.libraryView || this.libraryView === ZoteroPane.libraryView) && this.mode === "citations" && this.container?.style.display !== "none"
+        && getFirstSelectedLibraryID(this.libraryView?.collectionsView) === libraryID;
       try { await spPromptEmptyCitationGraph(libraryID, current); }
       catch (error) { if (this.active) this.status.textContent = getErrorMessage(error); Zotero.logError(error); }
     }
@@ -250,9 +261,9 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       const mode = this.mode;
       if (!mode) return { nodes: {} };
       // The trash also lists deleted collections and searches, which have none of the item methods.
-      const items = ZoteroPane.getSortedItems().filter(item => item instanceof Zotero.Item);
-      const collection = getFirstSelectedCollection();
-      const context = `${mode}:${getFirstSelectedLibraryID()}:${collection?.key || "library"}`;
+      const items = (this.libraryView?.itemsView ?? ZoteroPane).getSortedItems().filter(item => item instanceof Zotero.Item);
+      const collection = getFirstSelectedCollection(this.libraryView?.collectionsView);
+      const context = `${mode}:${getFirstSelectedLibraryID(this.libraryView?.collectionsView)}:${collection?.key || "library"}`;
       if (mode === "genealogy") {
         const genealogy: GraphData = await this.modeFunction[mode](items);
         genealogy.context = context;
@@ -264,7 +275,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
         minYear: getPref("graphView.minYear") || "", maxYear: getPref("graphView.maxYear") || "",
         hideIsolated: Boolean(getPref("graphView.hideIsolated"))
       };
-      const seeds = ZoteroPane.getSelectedItems().map(item => item.id);
+      const seeds = (this.libraryView?.itemsView ?? ZoteroPane).getSelectedItems().map(item => item.id);
       const graph = spFilterGraph(raw, seeds, options);
       // Labels are only needed for what is drawn; the filtered nodes are copies, so the raw graph keeps none.
       for (const [id, node] of Object.entries(graph.nodes)) {
@@ -274,7 +285,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
         node.label = this.getItemDisplayText(item);
         node.fullLabel = item.getDisplayTitle?.() || item.getField("title") || node.label;
       }
-      graph.totalNodes = Object.keys(raw.nodes).length;
+      graph.totalNodes = raw.totalNodes;
       graph.noSelection = options.scope === "selected" && !seeds.length;
       graph.yearFiltered = Boolean(options.minYear || options.maxYear);
       return graph;
@@ -287,6 +298,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       const version = this.rawGraphVersion;
       const raw: GraphData = await this.modeFunction[mode](items);
       raw.context = context;
+      raw.totalNodes = Object.keys(raw.nodes).length;
       for (const [id, node] of Object.entries(raw.nodes)) {
         if (node.type !== "item") continue;
         const item = Zotero.Items.get(Number(id));
@@ -353,19 +365,23 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       return spSharedGraph(items.filter(item => item.isRegularItem?.()), item => item.getTags().map(tag => tag.tag).filter(tag => !tag.startsWith("/")), "tag");
     }
     async createContainer() {
-      document.querySelectorAll("#graph").forEach(e => e.remove());
-      const getTreeNode = () => document.querySelector("#item-tree-main") || document.querySelector("#item-tree-main-default");
-      while (this.active && !getTreeNode()) {
-        await Zotero.Promise.delay(10000);
+      const doc = this.libraryView?.ownerDocument ?? this.ownerWindow.document;
+      const root = this.libraryView ?? doc;
+      const getTreeNode = () => root.querySelector("#item-tree-main, #item-tree-main-default, .item-tree-main")
+        ?? this.libraryView?.getElement("zotero-items-tree")?.firstElementChild;
+      if (!getTreeNode()) {
+        await new Promise<void>(resolve => {
+          const finish = () => { observer.disconnect(); resolve(); };
+          const observer = new this.ownerWindow.MutationObserver(() => { if (getTreeNode()) finish(); });
+          this.cleanups.push(finish);
+          observer.observe(root, { subtree: true, childList: true });
+        });
       }
-      if (!this.active) {
-        return;
-      }
-      // The loop above returns unless the item tree node exists.
-      const mainNode = getTreeNode()!;
+      const mainNode = this.active && getTreeNode();
+      if (!mainNode) return;
       const minHeight = 200;
-      const container = ztoolkit.UI.createElement(document, "div", {
-        id: "graph",
+      const container = ztoolkit.UI.createElement(doc, "div", {
+        id: this.libraryView && this.libraryView.tabID !== "zotero-pane" ? "graph-" + this.libraryView.tabID : "graph",
         styles: {
           width: "100%",
           minHeight: `${minHeight}px`,
@@ -375,7 +391,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
         }
       });
       spBuildGraphControls(this, container);
-      const frame = this.frame = ztoolkit.UI.createElement(document, "iframe", {
+      const frame = this.frame = ztoolkit.UI.createElement(doc, "iframe", {
         namespace: "html"
       });
       // Set the iframe's inherited scheme before it loads to avoid a white flash.
@@ -383,7 +399,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       container.append(frame);
       mainNode.append(container);
       this.container = container;
-      const resizer = this.resizer = spElement(document, "div");
+      const resizer = this.resizer = spElement(doc, "div");
       resizer.className = "sp-graph-resizer";
       container.insertBefore(resizer, frame);
       spMakeGraphResizable(this, container, resizer, minHeight);
@@ -413,7 +429,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       }, 0);
     }
     async initIFrame(frame) {
-      while (this.active && (!frame.contentWindow.renderer || !ZoteroPane.itemsView || !requireItemsView().onSelect)) {
+      while (this.active && (!frame.contentWindow.renderer || !(this.libraryView?.itemsView ?? ZoteroPane.itemsView) || !(this.libraryView?.itemsView ?? requireItemsView()).onSelect)) {
         await Zotero.Promise.delay(100);
       }
       if (!this.active) {
@@ -421,7 +437,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       }
       const renderer = this.renderer = frame.contentWindow.renderer;
       this.renderer.containerEl.style.height = "100%";
-      const selection = requireItemsView().onSelect;
+      const selection = (this.libraryView?.itemsView ?? requireItemsView()).onSelect;
       const onSelect = this._onSelectHandler = () => this.queueSelectionRefresh();
       selection.addListener(onSelect);
       this.cleanups.push(() => {
@@ -432,9 +448,9 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
         ztoolkit.log(e, id, type);
         if (type == "item") {
           if (e.ctrlKey || e.metaKey) {
-            requireItemsView().selectItems(ZoteroPane.getSelectedItems(true).concat([Number(id)]));
+            (this.libraryView?.itemsView ?? requireItemsView()).selectItems((this.libraryView?.itemsView ?? ZoteroPane).getSelectedItems(true).concat([Number(id)]));
           } else {
-            requireItemsView().selectItem(Number(id));
+            (this.libraryView?.itemsView ?? requireItemsView()).selectItem(Number(id));
           }
         } else if (type == "person") {
           this.showGenealogyPerson?.(id);
@@ -447,7 +463,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
           const ids = Object.keys(graph.nodes[id].links).filter(linkedId => {
             return graph.nodes[linkedId].type == "item";
           });
-          requireItemsView().selectItems(ids.map(Number));
+          (this.libraryView?.itemsView ?? requireItemsView()).selectItems(ids.map(Number));
         }
       };
       renderer.onNodeClick = onNodeClick;
@@ -468,7 +484,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
         this.schedule(() => this.refreshGraphView(), 0);
       };
       frame.addEventListener("dblclick", handleDoubleClick);
-      const observer = new window.ResizeObserver(() => { if (this.active) renderer.onResize(); });
+      const observer = new this.ownerWindow.ResizeObserver(() => { if (this.active) renderer.onResize(); });
       observer.observe(frame);
       this.cleanups.push(() => {
         observer.disconnect();
@@ -485,14 +501,14 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       if (!node) {
         return;
       }
-      const f = window.devicePixelRatio;
+      const f = this.ownerWindow.devicePixelRatio;
       const canvas = this.renderer.interactiveEl;
       const X = f * canvas.width / 2 - node.x * this.renderer.scale;
       const Y = f * canvas.height / 2 - node.y * this.renderer.scale;
       const panX = this.renderer.panX;
       const panY = this.renderer.panY;
       const duration = 500;
-      const startTime = window.performance.now();
+      const startTime = this.ownerWindow.performance!.now();
       const easeInOutQuad = t => t < 0.5 ? t * 2 * t : -1 + (4 - t * 2) * t;
       const animate = currentTime => {
         const elapsed = currentTime - startTime;
@@ -518,7 +534,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       if (!this.active || !renderer?.nodes.length) return;
       const nodes = renderer.nodes.filter(node => Number.isFinite(node.x) && Number.isFinite(node.y));
       if (!nodes.length) return;
-      const ratio = window.devicePixelRatio || 1;
+      const ratio = this.ownerWindow.devicePixelRatio || 1;
       const minX = Math.min(...nodes.map(node => node.x)), maxX = Math.max(...nodes.map(node => node.x));
       const minY = Math.min(...nodes.map(node => node.y)), maxY = Math.max(...nodes.map(node => node.y));
       const scale = Math.max(0.1, Math.min(2 * ratio, renderer.width * ratio / (maxX - minX + 220), renderer.height * ratio / (maxY - minY + 160)));
@@ -583,7 +599,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       if (!this.active) {
         return undefined;
       }
-      const timer = window.setTimeout(() => {
+      const timer = this.ownerWindow.setTimeout(() => {
         this.timers.delete(timer);
         if (!this.active) {
           return;
@@ -599,7 +615,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       if (!this.active) {
         return undefined;
       }
-      const frame = window.requestAnimationFrame(timestamp => {
+      const frame = this.ownerWindow.requestAnimationFrame(timestamp => {
         this.animationFrames.delete(frame);
         if (this.active) {
           callback(timestamp);

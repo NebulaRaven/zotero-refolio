@@ -4,7 +4,7 @@ import type { Cleanup } from '../../../types/addon.ts';
 
 const sharedPatches = new WeakMap<object, Map<string, { users: number; release: Cleanup }>>();
 
-function acquirePatch(target: object, key: string, install: () => Cleanup): Cleanup {
+export function acquirePatch(target: object, key: string, install: () => Cleanup): Cleanup {
   let entries = sharedPatches.get(target);
   if (!entries) sharedPatches.set(target, entries = new Map());
   let entry = entries.get(key);
@@ -21,8 +21,7 @@ function acquirePatch(target: object, key: string, install: () => Cleanup): Clea
   };
 }
 
-export function patchAll(): Cleanup {
-  const itemsView = requireItemsView();
+export function patchAll(itemsView = requireItemsView(), ownerWindow = window): Cleanup {
   const prototype = Zotero.CollectionTreeRow.prototype;
   addon.data.patch.getItems ??= { data: [] };
   addon.data.patch._displayColumnPickerMenu ??= { data: [] };
@@ -44,7 +43,6 @@ export function patchAll(): Cleanup {
   const releaseMenu = acquirePatch(itemsView, '_displayColumnPickerMenu', () => {
     let active = true;
     let timer: number | undefined;
-    const ownerWindow = window;
     const original = itemsView._displayColumnPickerMenu;
     const restore = replaceOwnedProperty(itemsView, '_displayColumnPickerMenu', function (this: _ZoteroTypes.ItemTree, ...args) {
       const result = original.apply(this, args);

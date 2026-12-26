@@ -14,7 +14,9 @@ import { getElements } from "../../utils/dom.ts";
     declare switchContainer: any;
     declare spacer: any;
 
-    constructor() {
+    declare libraryView: _ZoteroTypes.LibraryView | undefined;
+    constructor(libraryView?: _ZoteroTypes.LibraryView) {
+      this.libraryView = libraryView;
       this.active = true;
       this.cleanups = [];
       this.timers = new Set();
@@ -26,7 +28,7 @@ import { getElements } from "../../utils/dom.ts";
       });
     }
     async init() {
-      if (!(await waitForItemsViewTree(() => ZoteroPane.itemsView, () => this.active, () => Zotero.Promise.delay(100)))) {
+      if (!(await waitForItemsViewTree(() => (this.libraryView?.itemsView ?? ZoteroPane.itemsView), () => this.active, () => Zotero.Promise.delay(100)))) {
         return;
       }
       if (!this.active) {
@@ -63,7 +65,7 @@ import { getElements } from "../../utils/dom.ts";
       for (const columnsView of columnsViews) {
         if (columnsView.shortcut) {
           this.cleanups.push(registerShortcut(columnsView.shortcut, () => {
-            this.switchViewGroup(columnsView);
+            if (!this.libraryView || this.libraryView === ZoteroPane.libraryView) this.switchViewGroup(columnsView);
           }, "key"));
         }
       }
@@ -78,7 +80,7 @@ import { getElements } from "../../utils/dom.ts";
       }
     }
     getColumnModel() {
-      const itemsView = requireItemsView();
+      const itemsView = (this.libraryView?.itemsView ?? requireItemsView());
       const tree = itemsView.tree;
       const columnModel = tree?._columns;
       if (!columnModel) {
@@ -98,12 +100,12 @@ import { getElements } from "../../utils/dom.ts";
       };
     }
     async switchViewGroup(viewGroup) {
-      if (!this.active || !isItemsViewTreeReady(ZoteroPane.itemsView)) {
+      if (!this.active || !isItemsViewTreeReady((this.libraryView?.itemsView ?? ZoteroPane.itemsView))) {
         return;
       }
       try {
         ztoolkit.log("switch to", viewGroup.dataKeys);
-        const itemsView = requireItemsView();
+        const itemsView = (this.libraryView?.itemsView ?? requireItemsView());
         const model = this.getColumnModel();
         const prefs = buildViewGroupPrefs(viewGroup, model.columns, model.getPrefs());
         for (const column of model.columns) {
@@ -122,7 +124,7 @@ import { getElements } from "../../utils/dom.ts";
         const widths = Object.fromEntries(model.columns.filter(column => !column.hidden && typeof column.width === "number" && Number.isFinite(column.width)).map(column => [column.dataKey, column.width]));
         model.resize?.(widths, false);
         model.storePrefs(prefs);
-        const isCurrent = () => this.active && ZoteroPane.itemsView === itemsView;
+        const isCurrent = () => this.active && (this.libraryView?.itemsView ?? ZoteroPane.itemsView) === itemsView;
         if (!(await resetItemsViewColumns(itemsView, isCurrent)) || !isCurrent()) {
           return;
         }
@@ -199,7 +201,7 @@ import { getElements } from "../../utils/dom.ts";
       }
     }
     buildToolbarUI() {
-      const toolbar = document.querySelector("#zotero-items-toolbar")!;
+      const toolbar = (this.libraryView ? this.libraryView.getElement("zotero-items-toolbar") : document.querySelector("#zotero-items-toolbar"))!;
       const handleMouseEnter = () => {
         if (!this.active || !addon?.data?.alive) {
           return;
@@ -232,6 +234,7 @@ import { getElements } from "../../utils/dom.ts";
     }
     buildRightMenu() {
       const buildMenu = () => {
+        if (this.libraryView && this.libraryView !== ZoteroPane.libraryView) return;
         this.schedule(() => {
           const sort = views => {
             return views.sort((a, b) => Number(a.position) - Number(b.position));

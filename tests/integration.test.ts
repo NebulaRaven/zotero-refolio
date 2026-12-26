@@ -76,7 +76,7 @@ test('shutdown removes the menu labels resource from every main window',async()=
   const context: vm.Context = {addon,spShutdownCitations:async()=>{},config:{addonRef:'stylepersonal',addonInstance:'StylePersonal'},
     Zotero:{StylePersonal:addon,PreferencePanes:{unregister(){}}},ztoolkit:{unregisterAll:()=>{}}};
   vm.runInNewContext(await script(root+'/src/app/hooks.ts')+';globalThis.stop=onShutdown;',context);
-  context.windowRuntimes.set(win,{stopAll:async()=>{}});
+  context.windowRuntimes.set(win,{runtime:{stopAll:async()=>{}},views:new Map()});
   await context.stop();assert.equal(removed,1);assert.equal(context.windowRuntimes.size,0);
 });
 test('packaged default settings use the script loader and preserve existing preferences',async()=>{
