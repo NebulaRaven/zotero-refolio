@@ -14,10 +14,10 @@ import { LocalStorage } from "../../platform/persistence/storage.ts";
 import { config } from "../../config.ts";
 import { startItemTreeContributions } from "./itemTreeLifecycle.ts";
 import { adjustDialogLayout,escapeExceptAllowedTags,getColoredTags,getPublicationTitle,isEnabel,isOnlyEmoji,lineProgress,registerShortcut,updatePublicationTags } from "../../utils/base.ts";
-import { getString, getPreferenceOptionLabel } from "../../utils/locale.ts";
+import { getString, getPreferenceOptionLabel, getErrorMessage } from "../../utils/locale.ts";
 
-import { spGetJournalRanks,spGetManualJournalRecord,spOpenSettings } from "../../../app/manualRanks.ts";
-import { spGetAutomaticJournalRanks } from "../../../app/journalLookup.ts";
+import { spGetJournalRanks,spGetManualJournalRecord,spOpenSettings,spRefreshJournalViews } from "../../../app/manualRanks.ts";
+import { spGetAutomaticJournalRanks, spCloseJournalStorage } from "../../../app/journalLookup.ts";
 import { spRegisterMenu } from "../../../app/menus.ts";
 import { buildRatingStorageUpdate,isLegacyRatingTagName,isStatusTagName,resolveRating } from "./ratingTags.ts";
 import { getPref,setPref } from "../../utils/prefs.ts";
@@ -26,7 +26,7 @@ import { isTitleColumnItem,reconcileTitleCellDecorations } from "./titleCell.ts"
 import { drawOpacityProgress } from "../../utils/draw.ts";
 import ColorRNA_default from "color-rna";
 import { Tags } from "../tags/tags.ts";
-import { garden_default } from "../../utils/garden.ts";
+import { garden_default, gardenMetricField } from "../../utils/garden.ts";
 import { easyscholar_default } from "../../utils/easyscholar.ts";
 import { getFirstSelectedLibraryID } from "../../utils/zoteroSelection.ts";
 import { buildMenuPopup } from "../../platform/zotero/menu.ts";
@@ -47,6 +47,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
     declare patchRenderCell: Array<{ key: string; renderCell(cell: HTMLElement, index: number, row: Zotero.Item | Zotero.Collection | Zotero.Search | undefined): HTMLElement }>;
     declare ready: Promise<void>;
     declare localStorage: LocalStorage;
+    declare disposal?: Promise<void>;
 
     constructor() {
       this.active = true;
@@ -160,7 +161,6 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       addon.api.journalStorage = this.localStorage;
       this.trackCleanup(() => {
         if (addon.api.journalStorage === this.localStorage) delete addon.api.journalStorage;
-        this.localStorage.dispose();
         this.cache = {
           pdfPageNum: {}
         };
@@ -217,6 +217,10 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
                 context.setEnabled(regularItems(context).length > 0);
               },
               onCommand: async (_event, context) => {
+                if (this.localStorage.loadError) {
+                  window.alert(getErrorMessage(this.localStorage.loadError));
+                  return;
+                }
                 const titles = [...new Set(regularItems(context).map(item => getPublicationTitle(item)))];
                 for (const title of titles) {
                   try {
@@ -225,7 +229,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
                     ztoolkit.log(e);
                   }
                 }
-                await requireItemsView().refreshAndMaintainSelection();
+                await spRefreshJournalViews();
               }
             }]
           }]
@@ -291,7 +295,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
     }
     destroy() {
       if (!this.active) {
-        return;
+        return this.disposal;
       }
       this.active = false;
       for (const timer of this.timers) {
@@ -306,6 +310,8 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
         }
       }
       this.patchRenderCell.length = 0;
+      if (this.localStorage) this.disposal = spCloseJournalStorage(this.localStorage);
+      return this.disposal;
     }
     async registerColumn(key, getData, renderCell) {
       if (!this.active || !addon.data.alive) {
@@ -849,7 +855,7 @@ ${JSON.stringify(data.data)}`;
           };
         }
         const data = spGetJournalRanks(this.localStorage, publicationTitle);
-        if (spGetAutomaticJournalRanks(this.localStorage, publicationTitle) === undefined && getPref("publicationTagsColumn.automaticUpdates") !== false) {
+        if (!this.localStorage.loadError && spGetAutomaticJournalRanks(this.localStorage, publicationTitle) === undefined && getPref("publicationTagsColumn.automaticUpdates") !== false) {
           if (this.publicationUpdateGate.tryStart(publicationTitle)) {
             this.scheduleTimeout(async () => {
               try {
@@ -868,14 +874,15 @@ ${JSON.stringify(data.data)}`;
             data: false
           };
         }
+        const _src = getPref(`${key}Column.source`) || "easyscholar";
         const s = sortBy.map(k => {
-          const field = k.replace(/^-/, "");
+          const name = k.replace(/^-/, "");
+          const field = _src === "garden" ? gardenMetricField(name) : name;
           const fieldValue = String(data[field] ?? "");
           let info;
           if (!fieldValue) {
             return `${minRank}.000000`;
           }
-          const _src = getPref(`${key}Column.source`) || "easyscholar";
           const _fi = _src === "garden" ? garden_default : easyscholar_default;
           if (_fi[field]) {
             info = _fi[field](typeof fieldValue === "number" ? String(fieldValue) : fieldValue);
@@ -912,15 +919,12 @@ ${JSON.stringify(data.data)}`;
         }).join(".");
         return {
           sortIndex: s,
-          data
+          data: { publicationTitle, ranks: data }
         };
-      }, (span, data, index) => {
+      }, (span, { publicationTitle, ranks: data }) => {
         span.addEventListener("click", async () => {
-          const item = ZoteroPane.getSelectedItems()[0];
-          const publicationTitle = getPublicationTitle(item);
-          if (!publicationTitle) {
-            ztoolkit.log("No publicationTitle");
-          } else {
+          try {
+            if (this.localStorage.loadError) throw this.localStorage.loadError;
             new ztoolkit.ProgressWindow(getString("column-publicationTags"), {
               closeTime: 3000
             }).createLine({
@@ -928,8 +932,8 @@ ${JSON.stringify(data.data)}`;
               type: "default"
             }).show();
             await updatePublicationTags(this.localStorage, publicationTitle, "column-click");
-            await requireItemsView().refreshAndMaintainSelection();
-          }
+            await spRefreshJournalViews();
+          } catch (error) { window.alert(getErrorMessage(error)); }
         });
         if (Object.keys(data).length == 0) {
           return span;
@@ -1014,8 +1018,7 @@ ${JSON.stringify(data.data)}`;
             },
             attributes: {
               title: (() => {
-                const item = index >= 0 ? requireItemsView().getRow(index)?.ref : null;
-                const manual = item && spGetManualJournalRecord(getPublicationTitle(item));
+                const manual = spGetManualJournalRecord(publicationTitle);
                 return manual && Object.hasOwn(manual.fields, field) ? getString("ui-manual-journal-value") : "";
               })()
             },
@@ -1115,9 +1118,11 @@ ${JSON.stringify(data.data)}`;
       this.patchItemBox(key, "", getPref(`publicationColumn.fields`).split(/,\s*/));
     }
     async IF() {
+      await this.localStorage.lock.promise;
       const key = "IF";
       await this.registerColumn(key, item => {
-        const field = getPref(`IFColumn.field`);
+        const name = getPref(`IFColumn.field`);
+        const field = getPref("publicationTagsColumn.source") === "garden" ? gardenMetricField(name) : name;
         const publicationTitle = getPublicationTitle(item);
         if (!publicationTitle) {
           return {
@@ -1126,7 +1131,7 @@ ${JSON.stringify(data.data)}`;
           };
         }
         const data = spGetJournalRanks(this.localStorage, publicationTitle);
-        if (spGetAutomaticJournalRanks(this.localStorage, publicationTitle) === undefined && getPref("publicationTagsColumn.automaticUpdates") !== false) {
+        if (!this.localStorage.loadError && spGetAutomaticJournalRanks(this.localStorage, publicationTitle) === undefined && getPref("publicationTagsColumn.automaticUpdates") !== false) {
           if (this.publicationUpdateGate.tryStart(publicationTitle)) {
             this.scheduleTimeout(async () => {
               try {

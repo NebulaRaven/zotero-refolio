@@ -83,7 +83,7 @@ export interface EasyScholarRankInfo {
 }
 export interface EasyScholarResponse {
   data?: {
-    officialRank?: { all?: Record<string, unknown> };
+    officialRank?: { all?: Record<string, unknown>; metricYear?: unknown; metricYears?: Record<string, unknown> };
     customRank?: { rank?: unknown[]; rankInfo?: EasyScholarRankInfo[] };
   };
 }

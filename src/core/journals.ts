@@ -1,5 +1,5 @@
 import type { JournalName,JournalIndex,EasyScholarResponse,JournalRankMerge,JournalRankValue,JournalRankConflict,JournalQuery } from "./models.ts";
-import { spManualRankRecord } from "./manualRanks.ts";
+import { spJournalQuartile, spManualRankRecord } from "./manualRanks.ts";
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import spJournalDatabase from "../../data/journals.json" with { type: "json" };
 
@@ -58,11 +58,11 @@ export function spPublicationNames(title: string, rawAliases: unknown = "{}"): s
   }).slice(0, 6);
 }
 
-export function spJournalQuery(title: string, rawAliases: unknown, rawManual: unknown, provider = 'easyscholar'): JournalQuery {
+export function spJournalQuery(title: string, rawAliases: unknown, rawManual: unknown, provider = 'easyscholar', account = provider): JournalQuery {
   const originalNames = spPublicationNames(title, rawAliases);
   const queryTitle = spManualRankRecord(rawManual, originalNames, spNormalizeJournalName)?.queryTitle?.trim();
   const names = queryTitle ? spPublicationNames(queryTitle, rawAliases) : originalNames;
-  return { provider, names, redirected: Boolean(queryTitle), identity: JSON.stringify([provider, names.map(spNormalizeJournalName)]) };
+  return { provider, names, redirected: Boolean(queryTitle), identity: JSON.stringify([account, names.map(spNormalizeJournalName)]) };
 }
 
 function comparableRank(value: string): string {
@@ -70,12 +70,21 @@ function comparableRank(value: string): string {
   return /^\d+(?:\.\d+)?$/.test(normalized) ? String(Number(normalized)) : normalized;
 }
 
-export function spMergeRanks(sources: Array<{ name: string; response: EasyScholarResponse | null | undefined }>): JournalRankMerge {
+export interface JournalSource { name: string; response: EasyScholarResponse | null | undefined; }
+
+export function spValidJournalResponse(response: unknown): response is EasyScholarResponse {
+  const all = (response as EasyScholarResponse | null)?.data?.officialRank?.all;
+  return !!all && typeof all === 'object' && !Array.isArray(all) &&
+    Object.values(all).every(value => value == null || typeof value === 'string' || Number.isFinite(value));
+}
+
+export function spMergeRanks(sources: JournalSource[]): JournalRankMerge {
   const rank = new Map<string, string>();
   const values = new Map<string, JournalRankValue[]>();
   const put = (key: string, value: unknown, name: string, kind: JournalRankValue['kind']) => {
     if (!key || value === undefined || value === null || !String(value).trim()) return;
-    const text = String(value).trim();
+    const raw = String(value).trim();
+    const text = key === 'JCR' ? spJournalQuartile(raw) ?? raw : raw;
     if (!rank.has(key)) rank.set(key, text);
     if (!values.has(key)) values.set(key, []);
     values.get(key)!.push({ name, kind, value: text });

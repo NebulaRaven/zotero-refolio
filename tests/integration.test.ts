@@ -1,5 +1,6 @@
 import { testGetString, testGetErrorMessage } from './localization.ts';
 import { script } from './source.mts';
+import { journalHost } from './journal-host.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -7,7 +8,8 @@ import vm from 'node:vm';
 import { assemble, filesIn, root, validateManifest, compileScript, createUpdateManifest, sourceFiles } from '../scripts/build.mts';
 import { createHash } from 'node:crypto';
 import { zip } from '../scripts/zip.mts';
-import { spPublicationNames, spNormalizeJournalName, spMergeRanks, spJournalQuery, spJournalConflictSignature } from '../src/core/journals.ts';
+import { spJournalSnapshots, spAppendJournalSnapshots } from '../src/core/journalHistory.ts';
+import { spPublicationNames, spNormalizeJournalName, spMergeRanks, spJournalQuery, spJournalConflictSignature, spValidJournalResponse } from '../src/core/journals.ts';
 import { spManualRankRecord, spReadManualRanks } from '../src/core/manualRanks.ts';
 
 test('assembled plugin parses, has its own namespace, and contains no Pro authorization runtime', async()=>{
@@ -116,12 +118,13 @@ test('graph refresh tolerates labels whose Pixi graphics have not been created y
 async function journalHarness(responseByName, oldRank={}, title='Acta Psychologica Sinica') {
   const code=await script(root+'/src/upstream/utils/base.ts', 'updatePublicationTags');
   let stored;const urls: string[]=[]; const cache: Record<string, unknown> = {rank:oldRank};
-  const context: vm.Context = {spPublicationNames,spNormalizeJournalName,spMergeRanks,spJournalQuery,spJournalConflictSignature,spManualRankRecord,spReadManualRanks,
+  const context: vm.Context = {...journalHost(),spValidJournalResponse,spJournalSnapshots,spAppendJournalSnapshots,
+    spPublicationNames,spNormalizeJournalName,spMergeRanks,spJournalQuery,spJournalConflictSignature,spManualRankRecord,spReadManualRanks,
     getString: testGetString,getErrorMessage: testGetErrorMessage,ztoolkit:{ProgressWindow:class {show(){return this;} createLine(){return this;}}},getPref:key=>({
     'publicationTagsColumn.source':'easyscholar','easyscholar.secretKey':'TEST_KEY',
     'publicationTagsColumn.aliases':'{}'
   })[key],getPublicationTagNotificationPolicy:()=>({showError:false,showResult:false}),getHTTPStatus:()=>500,
-  publicationRequestScheduler:{run:(_key,fn)=>fn()},requests:{get:async url=>{
+  publicationRequestScheduler:{run:(_key,fn)=>fn()},easyScholar:{get:async url=>{
     urls.push(url);const name=new URL(url).searchParams.get('publicationName')!;
     const response=responseByName[name];if(response instanceof Error)throw response;return response;
   }}};
@@ -129,7 +132,10 @@ async function journalHarness(responseByName, oldRank={}, title='Acta Psychologi
   vm.runInNewContext(code+';globalThis.run=updatePublicationTags;',context);
   vm.runInNewContext(await script(root+'/src/upstream/utils/publicationTagUpdatePolicy.ts','PublicationTagUpdateBackoff'),context);
   context.publicationTagUpdateBackoff=new context.PublicationTagUpdateBackoff(0,0,{now:()=>0});
-  await context.run({get:(_item,field)=>cache[field],set:async(item,field,value)=>{assert.equal(item.key,title);cache[field]=value;if(field==='rank')stored=value;}},title);
+  if (Object.keys(oldRank).length) cache.rankLookup={...context.spGetJournalQuery(title),conflicts:[],failedNames:[]};
+  await context.run({get:(_item,field)=>cache[field],setAndFlush:async entries=>{
+    for(const {item,key,value} of entries){assert.equal(item.key,title);cache[key]=value;if(key==='rank')stored=value;}
+  }},title);
   return {stored:stored&&JSON.parse(JSON.stringify(stored)),urls};
 }
 test('actual journal updater merges English IF with Chinese PKU labels',async()=>{
@@ -145,7 +151,7 @@ test('actual journal updater uses the built-in CSCD names and leaves primary ran
   assert.deepEqual(stored,{sciif:'1.2',pku:'北大中文核心',cscd:'核心库'});
   assert.deepEqual(urls.map(url=>new URL(url).searchParams.get('publicationName')),['Acta Metrologica Sinica','计量学报']);
 });
-test('actual journal updater preserves old fields on partial alias failure and never erases cache on total failure',async()=>{
+test('actual journal updater preserves same-account fields on partial alias failure and never erases cache on total failure',async()=>{
   let result=await journalHarness({'Acta Psychologica Sinica':{data:{officialRank:{all:{sciif:2.4}}}},'心理学报':new Error('network')},{pku:'北核',sciif:'2.0'});
   assert.deepEqual(result.stored,{pku:'北核',sciif:'2.4'});
   result=await journalHarness({'Acta Psychologica Sinica':new Error('network'),'心理学报':new Error('network')},{pku:'北核'});

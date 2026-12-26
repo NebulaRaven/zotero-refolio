@@ -282,14 +282,16 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
     const keys = ['publicationTagsColumn.automaticUpdates', 'publicationTagsColumn.source', 'easyscholar.secretKey',
       'publicationTagsColumn.manualRanks', 'function.manualJournalRanks.enable'];
     const before = keys.map(key => [key, api.getPref(key)] as const);
-    const originalGet = api.requests.get;
+    const probe = await api.easyScholar.get('data:application/json,%7B%22ok%22%3Atrue%7D');
+    assert(probe && typeof probe === 'object' && 'ok' in probe && probe.ok, 'The credentialed journal transport could not read JSON');
+    const originalGet = api.easyScholar.get;
     const queried: string[] = [];
     try {
       api.setPref('publicationTagsColumn.automaticUpdates', false);
       api.setPref('publicationTagsColumn.source', 'easyscholar');
       api.setPref('function.manualJournalRanks.enable', true);
       api.setPref('easyscholar.secretKey', 'REFOLIO_NATIVE_FIXTURE');
-      api.requests.get = async url => {
+      api.easyScholar.get = async url => {
         const name = new URL(url).searchParams.get('publicationName')!; queried.push(name);
         const ranks = { 'Acta Psychologica Sinica': { sciif: '2', ssci: 'Q1' },
           '心理学报': { sciif: '3', pku: '北核', cscd: 'CSCD' },
@@ -319,7 +321,13 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
       await waitFor(() => !saveButton.disabled, 'Manual rating save did not finish');
       assert(api.spGetJournalRanks(storage, '心理学报')!.sciif === '9', 'Manual override did not apply to the Chinese alias');
       assert(panel.querySelector('.sp-journal-conflicts').textContent.includes('9 ('), 'The chosen manual value is missing');
+      const history = panel.querySelector('.sp-journal-history');
+      history.open = true;
+      assert(history.querySelector('tbody')?.textContent.includes('EasyScholar'), 'Real lookup did not populate journal history');
+      assert(history.querySelector('tbody')?.textContent.includes('2'), 'A manual override replaced the original historical IF');
+      history.scrollIntoView({ block: 'center' });
       await capture('journal-settings', preferences);
+      history.open = false;
       addon.api.openManualJournal!('Human Nature');
       control(panel, api.getString('ui-query-journal-name')).value = 'Human Nature-An Interdisciplinary Biosocial Perspective';
       saveButton.click(); await waitFor(() => !saveButton.disabled, 'Query-name save did not finish');
@@ -329,9 +337,15 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
       await storage.flush();
       const disk = JSON.parse(await IOUtils.readUTF8(storage.filename));
       assert(disk['Human Nature'].rankLookup.names[0].startsWith('Human Nature-An'), 'Journal lookup did not persist to disk');
+      assert(!JSON.stringify(disk).includes('REFOLIO_NATIVE_FIXTURE'), 'Journal cache stored the API key');
+      api.setPref('easyscholar.secretKey', 'REFOLIO_NATIVE_OTHER');
+      assert(!api.spGetJournalLookup(storage, 'Human Nature') && !api.spGetAutomaticJournalRanks(storage, 'Human Nature'),
+        'Changing credentials exposed the previous account’s journal data');
+      api.setPref('easyscholar.secretKey', 'REFOLIO_NATIVE_FIXTURE');
+      assert(api.spGetAutomaticJournalRanks(storage, 'Human Nature')?.sciif === '2.0', 'The original account lost its cache');
       report.journalQueries = queried;
     } finally {
-      api.requests.get = originalGet;
+      api.easyScholar.get = originalGet;
       for (const [key, value] of before) if (value !== undefined) api.setPref(key, value);
     }
   });

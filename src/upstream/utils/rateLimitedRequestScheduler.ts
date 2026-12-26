@@ -1,8 +1,10 @@
+  type RequestFactory = () => Promise<unknown> | symbol;
+
   export class RateLimitedRequestScheduler {
     declare intervalMs: any;
     declare clock: any;
     declare schedule: Promise<void>;
-    declare inFlight: Map<any, any>;
+    declare inFlight: Map<string, { result: Promise<unknown>; factories: RequestFactory[] }>;
     declare lastStart: any;
 
     constructor(intervalMs, clock) {
@@ -11,10 +13,11 @@
       this.schedule = Promise.resolve();
       this.inFlight = new Map();
     }
-    run(key, requestFactory) {
+    run(key: string, requestFactory: RequestFactory, skipped?: symbol) {
       const existing = this.inFlight.get(key);
       if (existing) {
-        return existing;
+        existing.factories.push(requestFactory);
+        return existing.result;
       }
       let resolveRequest;
       let rejectRequest;
@@ -22,9 +25,10 @@
         resolveRequest = resolve;
         rejectRequest = reject;
       });
-      this.inFlight.set(key, result);
+      const factories = [requestFactory];
+      this.inFlight.set(key, { result, factories });
       const clear = () => {
-        if (this.inFlight.get(key) === result) {
+        if (this.inFlight.get(key)?.result === result) {
           this.inFlight.delete(key);
         }
       };
@@ -37,8 +41,17 @@
               await this.clock.delay(waitTime);
             }
           }
-          this.lastStart = this.clock.now();
-          Promise.resolve().then(requestFactory).then(resolveRequest, rejectRequest);
+          // Several titles can share an alias. The first caller may have changed its
+          // query while waiting, so start the request for the first remaining caller.
+          for (const start of factories) {
+            const request = start();
+            if (request === skipped) continue;
+            this.lastStart = this.clock.now();
+            resolveRequest(request);
+            return;
+          }
+          clear();
+          resolveRequest(skipped);
         } catch (error) {
           rejectRequest(error);
         }

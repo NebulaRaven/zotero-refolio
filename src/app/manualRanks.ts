@@ -6,6 +6,7 @@ import { config } from "../upstream/config.ts";
 import { spElement,spSelect,spSelectOptions } from "./ui.ts";
 import { spRegisterMenu } from "./menus.ts";
 import { getPublicationTitle,updatePublicationTags } from "../upstream/utils/base.ts";
+import { spRenderJournalHistory } from "./journalHistory.ts";
 import { spGetAutomaticJournalRanks,spGetJournalLookup,spJournalChosenValue,spJournalPreferences,spRememberJournal } from "./journalLookup.ts";
 // SPDX-License-Identifier: AGPL-3.0-or-later
 export function spGetManualJournalRecord(title) {
@@ -19,6 +20,19 @@ export function spGetManualJournalRecord(title) {
 export function spGetJournalRanks(storage, title) {
   return spEffectiveRanks(spGetAutomaticJournalRanks(storage, title), spGetManualJournalRecord(title));
 }
+export async function spRefreshJournalViews() {
+  const views = new Set<_ZoteroTypes.ItemTree>();
+  for (const win of Zotero.getMainWindows()) {
+    const pane = win.ZoteroPane;
+    if (pane?.libraryViews) {
+      for (const view of pane.libraryViews) if (view.loaded && view.itemsView) views.add(view.itemsView);
+    } else if (pane?.itemsView) views.add(pane.itemsView);
+  }
+  await Promise.all([...views].map(async view => {
+    if (!view._uninitialized) await view.refreshAndMaintainSelection();
+  }));
+}
+
 export function spOpenSettings(journal?: string) {
   if (journal) addon.api.pendingManualJournal = journal;
   const win = Zotero.Utilities.Internal.openPreferences("stylepersonal-preferences");
@@ -56,10 +70,26 @@ export function spRenderManualRanks(doc, parent, status) {
   queryTitle.setAttribute("aria-label", getString("ui-query-journal-name"));
   queryTitle.placeholder = getString("ui-use-the-publication-name");
   create("p", section, getString("ui-enter-the-current-or-full-journal-name-to-query")).className = "sp-help";
+  const history = create("details", section); history.className = "sp-journal-history"; history.hidden = true;
+  create("summary", history, getString("ui-journal-history"));
+  create("p", history, getString("ui-journal-history-help")).className = "sp-help";
+  const historyBody = create("div", history);
   const conflicts = create("div", section); conflicts.className = "sp-journal-conflicts";
+  let historyEditor: ReturnType<typeof spRenderJournalHistory> | undefined;
   const renderLookup = () => {
     conflicts.replaceChildren();
     const storage = addon.api.journalStorage;
+    history.hidden = !storage;
+    if (!storage) {
+      historyEditor = undefined;
+      historyBody.replaceChildren();
+    } else if (historyEditor?.title === loadedTitle && historyEditor.storage === storage) {
+      historyEditor.refresh();
+    } else {
+      const journal = loadedTitle;
+      historyEditor = spRenderJournalHistory(doc, historyBody, journal, storage,
+        () => active && journal === loadedTitle && title.value.trim() === journal && addon.api.journalStorage === storage);
+    }
     const report = storage && spGetJournalLookup(storage, loadedTitle);
     if (!report) return;
     create("p", conflicts, `${getString("ui-queried")}: ${report.names.join(" / ")}`);
@@ -97,10 +127,13 @@ export function spRenderManualRanks(doc, parent, status) {
     rows.set(field, { mode, input });
   };
   const render = name => {
-    loadedTitle = name.trim(); if (!loadedTitle) return;
+    const journal = name.trim();
+    if (!journal) throw new Error(getString("ui-load-a-journal-first"));
+    const names = spPublicationNames(journal, getPref("publicationTagsColumn.aliases") || "{}");
+    const record = spManualRankRecord(getPref("publicationTagsColumn.manualRanks"), names, spNormalizeJournalName);
     generation++;
-    loadedNames = spPublicationNames(loadedTitle, getPref("publicationTagsColumn.aliases") || "{}");
-    const record = spManualRankRecord(getPref("publicationTagsColumn.manualRanks"), loadedNames, spNormalizeJournalName);
+    loadedTitle = journal;
+    loadedNames = names;
     queryTitle.value = record?.queryTitle || "";
     title.value = loadedTitle; namesText.textContent = loadedNames.join(" / "); rows.clear(); body.replaceChildren();
     const fieldsKey = getPref("publicationTagsColumn.source") === "garden" ? "gardenFields" : "fields";
@@ -151,12 +184,10 @@ export function spRenderManualRanks(doc, parent, status) {
       let updated;
       if (queryChanged && storage) {
         await storage.lock.promise;
+        if (storage.loadError) throw storage.loadError;
         updated = await updatePublicationTags(storage, journal, "settings");
       }
-      for (const win of Zotero.getMainWindows()) {
-        const itemsView = win.ZoteroPane?.itemsView;
-        if (itemsView) await itemsView.refreshAndMaintainSelection();
-      }
+      await spRefreshJournalViews();
       if (!active || generation !== currentGeneration) return;
       refreshSaved(); renderLookup();
       if (queryChanged && (!storage || updated === undefined)) {
@@ -180,14 +211,12 @@ export function spRenderManualRanks(doc, parent, status) {
       const storage = addon.api.journalStorage;
       if (!storage) throw new Error(getString("ui-enable-the-item-table-and-restart-zotero-to-query"));
       await storage.lock.promise;
+      if (storage.loadError) throw storage.loadError;
       const updated = await updatePublicationTags(storage, journal, "settings");
+      await spRefreshJournalViews();
       if (!active || generation !== currentGeneration) return;
       renderLookup();
       status.textContent = updated === undefined ? getString("ui-journal-lookup-failed") : getString("ui-journal-ratings-updated");
-      for (const win of Zotero.getMainWindows()) {
-        const view = win.ZoteroPane?.itemsView;
-        if (view) await view.refreshAndMaintainSelection();
-      }
     } catch (error) { if (active && generation === currentGeneration) status.textContent = getErrorMessage(error); }
     finally { if (active) refresh.disabled = false; }
   });

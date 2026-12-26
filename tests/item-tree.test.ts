@@ -138,6 +138,70 @@ test('rating stars declare a valid display value', async () => {
   for (const star of stars) assert.equal(star.styles.display, 'inline-block');
 });
 
+test('journal cells use their own title and refresh every loaded library view across windows', async () => {
+  const queries: string[] = [], refreshes: string[] = [];
+  const itemTree = (name: string) => ({ refreshAndMaintainSelection: async () => { refreshes.push(name); } });
+  const active = itemTree('active');
+  const windows = [{ ZoteroPane: { itemsView: active, libraryViews: [
+    { loaded: true, itemsView: active }, { loaded: true, itemsView: itemTree('other') },
+    { loaded: false, itemsView: itemTree('closed') }] } }, { ZoteroPane: { itemsView: itemTree('legacy') } }];
+  const ctx = await loadItemTree({
+    Zotero: { locale: 'en', getMainWindows: () => windows }, ZoteroPane: { getSelectedItems: () => [{ title: 'Another journal' }] },
+    getPublicationTitle: item => item.title, spGetJournalRanks: () => ({}), spGetAutomaticJournalRanks: () => ({}),
+    updatePublicationTags: async (_storage, title) => { queries.push(title); },
+    ztoolkit: { ProgressWindow: class { createLine() { return this; } show() {} } }
+  }, { 'publicationTagsColumn.sortBy': 'sci', 'publicationColumn.fields': 'publicationTitle' });
+  vm.runInNewContext(await script(new URL('../src/app/manualRanks.ts', import.meta.url), 'spRefreshJournalViews'), ctx);
+  let read, render, click;
+  await ctx.ItemTree.prototype.publicationTags.call({ localStorage: { lock: { promise: Promise.resolve() } },
+    registerColumn: (_key, provider, renderer) => { read = provider; render = renderer; }, patchSetting() {}, patchItemBox() {} });
+  const span = { addEventListener: (_type, listener) => { click = listener; } };
+  render(span, JSON.parse(JSON.stringify(read({ title: 'Clicked journal' }).data)), 3);
+  await click();
+  assert.deepEqual(queries, ['Clicked journal']);
+  assert.deepEqual(refreshes.sort(), ['active', 'legacy', 'other']);
+});
+
+test('a journal cache load failure prevents both columns scheduling requests', async () => {
+  const ctx = await loadItemTree({ getPublicationTitle: () => 'Sleep', spGetJournalRanks: () => undefined,
+    spGetAutomaticJournalRanks: () => undefined }, { 'publicationTagsColumn.sortBy': 'sci', 'publicationColumn.fields': 'publicationTitle' });
+  const columns = new Map();
+  const host = { localStorage: { lock: { promise: Promise.resolve() }, loadError: new Error('Unreadable cache') },
+    registerColumn: (key, provider) => columns.set(key, provider), patchSetting() {}, patchItemBox() {},
+    publicationUpdateGate: { tryStart: () => true }, scheduleTimeout: () => assert.fail('Unexpected lookup') };
+  await ctx.ItemTree.prototype.publicationTags.call(host);
+  await ctx.ItemTree.prototype.IF.call(host);
+  for (const key of ['publicationTags', 'IF']) columns.get(key)({});
+});
+
+test('item tree shutdown drains accepted journal changes and waits for disposal', async () => {
+  const ctx = await loadItemTree();
+  for (const file of ['app/journalLookup', 'upstream/features/item-tree/itemTreeLifecycle']) {
+    vm.runInNewContext(await script(new URL('../src/' + file + '.ts', import.meta.url)), ctx);
+  }
+  const deferred = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => resolve = done);
+    return { promise, resolve };
+  };
+  const write = deferred(), close = deferred(), closing = deferred();
+  let disposed = 0;
+  const storage = { get() {}, setAndFlush: () => write.promise, dispose() { disposed++; closing.resolve(); return close.promise; } };
+  const tree = Object.assign(Object.create(ctx.ItemTree.prototype), { active: true, ready: Promise.resolve(),
+    timers: new Set(), cleanups: [], patchRenderCell: [], localStorage: storage });
+  const context: vm.Context = { addon: { api: {} } };
+  const stop = ctx.startDeferredItemTree(context, tree, error => assert.fail(String(error.error)));
+  await context.addon.api.itemTreeReady;
+  const saving = ctx.spUpdateJournalHistory(storage, 'Sleep', () => [{ rank: { IF: '2' } }]);
+  let stopped = false;
+  const pending = stop().then(() => stopped = true);
+  await Promise.resolve(); assert.equal(disposed, 0);
+  write.resolve(); await saving; await closing.promise;
+  assert.equal(stopped, false); assert.equal(tree.destroy(), tree.disposal);
+  close.resolve(); await pending;
+  assert.equal(disposed, 1); assert.equal(context.addon.api.itemTreeReady, undefined);
+});
+
 test('linking related items still saves and finishes when the graph view is turned off', async () => {
   const shortcuts = new Map<string, () => Promise<void>>();
   const paper = (id: number) => ({ id, related: [] as number[], saved: 0, isRegularItem: () => true,

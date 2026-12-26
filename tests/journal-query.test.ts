@@ -4,8 +4,10 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { script } from './source.mts';
 import { domFixture } from './dom-fixture.ts';
+import { journalHost } from './journal-host.ts';
 import * as journals from '../src/core/journals.ts';
 import * as manual from '../src/core/manualRanks.ts';
+import * as history from '../src/core/journalHistory.ts';
 
 const normalize = journals.spNormalizeJournalName;
 const response = (all: Record<string, unknown>) => ({ data: { officialRank: { all } } });
@@ -54,9 +56,14 @@ async function fixture(prefs: Record<string, unknown> = {}) {
   const cache = new Map<string, Record<string, Record<string, unknown>>>(), notices: Array<{ title: string; lines: Array<{ text: string }> }> = [], calls: string[] = [];
   const storage = { lock: { promise: Promise.resolve() },
     get: (item, key) => cache.get(item.key)?.[key],
-    set: async (item, key, value) => { if (!cache.has(item.key)) cache.set(item.key, {}); cache.get(item.key)![key] = value; } };
+    setAndFlush: async (entries: Array<{ item: { key: string }; key: string; value: unknown }>) => {
+      for (const { item, key, value } of entries) {
+        if (!cache.has(item.key)) cache.set(item.key, {});
+        cache.get(item.key)![key] = value as Record<string, unknown>;
+      }
+    } };
   const handlers = new Map<string, () => unknown | Promise<unknown>>();
-  const ctx: vm.Context = { ...journals, ...manual, getPref: key => values[key], setPref: (key, value) => values[key] = value,
+  const ctx: vm.Context = { ...journalHost(), ...journals, ...manual, ...history, getPref: key => values[key], setPref: (key, value) => values[key] = value,
     getString: testGetString, getErrorMessage: testGetErrorMessage, addon: { api: { journalStorage: storage } },
     ztoolkit: { ProgressWindow: class {
       lines: Array<{ text: string }> = []; constructor(title) { notices.push({ title, lines: this.lines }); }
@@ -67,7 +74,7 @@ async function fixture(prefs: Record<string, unknown> = {}) {
     } } },
     showPublicationTagsError() {},
     publicationRequestScheduler: { run: (_key, fn) => fn() },
-    requests: { get: async url => { const name = new URL(url).searchParams.get('publicationName')!; calls.push(name); return handlers.get(name)?.(); } }
+    easyScholar: { get: async url => { const name = new URL(url).searchParams.get('publicationName')!; calls.push(name); return handlers.get(name)?.(); } }
   };
   for (const file of ['app/journalLookup.ts', 'app/ui.ts', 'upstream/utils/publicationTagUpdatePolicy.ts']) vm.runInNewContext(await script(new URL(file, root)), ctx);
   for (const fn of ['updatePublicationTags', 'getGardenJournalRank', 'getHTTPStatus']) vm.runInNewContext(await script(new URL('upstream/utils/base.ts', root), fn), ctx);
@@ -129,7 +136,7 @@ test('changing a query hides stale cache and discards an older in-flight result'
 
 test('partial renamed queries preserve only cache from the same query and record failed aliases', async () => {
   const f = await fixture({ 'publicationTagsColumn.aliases': JSON.stringify({ New: ['新刊'] }) });
-  await f.storage.set({ key: 'Old' }, 'rank', { sciif: '1', pku: 'Old label' });
+  await f.storage.setAndFlush([{ item: { key: 'Old' }, key: 'rank', value: { sciif: '1', pku: 'Old label' } }]);
   f.setQuery('Old', 'New');
   f.handlers.set('New', () => response({ sciif: '8' }));
   f.handlers.set('新刊', () => { throw new Error('network'); });
@@ -225,14 +232,111 @@ test('a throttled provider drops queued automatic requests, but a queued manual 
   assert.equal(f.cache.get('B')!.rank['sciif'], '1');
 });
 
-test('journal requests let throttling reach the backoff instead of being retried inside Zotero', async () => {
-  const f = await fixture(); const options: Array<{ noRetryOnThrottle?: boolean } | undefined> = [];
-  f.ctx.requests.get = async (_url, _type, _headers, _throw, requestOptions) => { options.push(requestOptions); return response({ sciif: 1 }); };
-  await f.run('A');
-  f.values['publicationTagsColumn.source'] = 'garden';
-  f.ctx.Zotero.HTTP.request = async (_method, _url, requestOptions) => { options.push(requestOptions); return { status: 200, response: { results: [{ matched: true, labels: [] }] } }; };
+async function queuedFixture() {
+  const f = await fixture();
+  vm.runInNewContext(await script(new URL('upstream/utils/rateLimitedRequestScheduler.ts', root)), f.ctx);
+  f.ctx.publicationRequestScheduler = new f.ctx.RateLimitedRequestScheduler(600, { now: f.now, delay: f.advance });
+  return f;
+}
+
+test('queued lookups recheck settings, query, account and storage before contacting a provider', async () => {
+  for (const change of ['disable', 'provider', 'query', 'account', 'close', 'dispose']) {
+    const f = await queuedFixture();
+    f.handlers.set('Sleep', () => response({ sciif: 4 }));
+    const pending = f.run('Sleep');
+    if (change === 'disable') f.values['publicationTagsColumn.automaticUpdates'] = false;
+    if (change === 'provider') f.values['publicationTagsColumn.source'] = 'garden';
+    if (change === 'query') f.setQuery('Sleep', 'Other');
+    if (change === 'account') f.values['easyscholar.secretKey'] = 'NEW';
+    if (change === 'close') await f.ctx.spCloseJournalStorage(Object.assign(f.storage, { async dispose() {} }));
+    if (change === 'dispose') Object.assign(f.storage, { disposed: true });
+    await pending;
+    assert.deepEqual(f.calls, [], change);
+    assert.equal(f.cache.size, 0, change);
+    if (change === 'disable') {
+      await f.run('Sleep', 'settings');
+      assert.deepEqual(f.calls, ['Sleep']);
+      assert.equal(f.cache.get('Sleep')!.rank.sciif, '4');
+    }
+  }
+});
+
+test('a shared provider request still serves each journal with a current query', async () => {
+  for (const changed of ['First', 'Second']) {
+    const f = await queuedFixture();
+    f.setQuery('First', 'Shared'); f.setQuery('Second', 'Shared');
+    f.handlers.set('Shared', () => response({ sciif: 4 }));
+    const pending = Promise.all([f.run('First'), f.run('Second')]);
+    f.setQuery(changed, 'Other');
+    await pending;
+    assert.deepEqual(f.calls, ['Shared']);
+    assert.equal(f.cache.has(changed), false);
+    assert.equal(f.cache.get(changed === 'First' ? 'Second' : 'First')!.rank.sciif, '4');
+  }
+});
+
+test('turning off automatic updates discards a pending response and skips remaining aliases', async () => {
+  const f = await fixture({ 'publicationTagsColumn.aliases': JSON.stringify({ Sleep: ['Other'] }) });
+  f.handlers.set('Sleep', () => response({ sciif: 4 }));
+  const pending = f.run('Sleep');
+  f.values['publicationTagsColumn.automaticUpdates'] = false;
+  await pending;
+  assert.deepEqual(f.calls, ['Sleep']);
+  assert.equal(f.cache.size, 0);
+});
+
+test('an invalidated lookup cannot commit after waiting for the journal storage lock', async () => {
+  for (const change of ['disable', 'close']) {
+    const f = await fixture();
+    f.handlers.set('Sleep', () => response({ sciif: 4 }));
+    let unlock!: () => void;
+    f.storage.lock.promise = new Promise<void>(resolve => unlock = resolve);
+    const pending = f.run('Sleep');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(f.calls, ['Sleep']);
+    const closing = change === 'close' && f.ctx.spCloseJournalStorage(Object.assign(f.storage, { async dispose() {} }));
+    if (change === 'disable') f.values['publicationTagsColumn.automaticUpdates'] = false;
+    unlock();
+    await Promise.all([pending, closing]);
+    assert.equal(f.cache.size, 0, change);
+  }
+});
+
+test('EasyScholar keeps credential URLs out of Zotero HTTP logs and preserves refusal codes', async () => {
+  const f = await fixture();
+  f.ctx.AbortSignal = AbortSignal;
+  const requests: string[] = [];
+  let logged = false;
+  f.ctx.Zotero.HTTP.request = () => { logged = true; };
+  f.ctx.window.fetch = async (url, options) => {
+    requests.push(url);
+    assert.equal(options.cache, 'no-store');
+    assert.equal(options.credentials, 'omit');
+    assert.equal(options.referrerPolicy, 'no-referrer');
+    assert.equal(options.redirect, 'error');
+    assert.ok(options.signal instanceof AbortSignal);
+    return { status: 401 };
+  };
+  vm.runInNewContext(await script(new URL('upstream/utils/rateLimitedRequestScheduler.ts', root)), f.ctx);
+  vm.runInNewContext(await script(new URL('upstream/utils/base.ts', root)), f.ctx);
+  await f.run('Sleep');
+  await f.run('Other');
+  assert.equal(logged, false);
+  assert.equal(requests.length, 1, 'The 401 should pause requests for this account');
+  assert.equal(new URL(requests[0]).searchParams.get('secretKey'), 'TEST');
+  await assert.rejects(f.ctx.easyScholar.get(requests[0]), error =>
+    (error as { status: number }).status === 401 && !String(error).includes('TEST'));
+});
+
+test('Garden lets throttling reach the backoff instead of being retried inside Zotero', async () => {
+  const f = await fixture({ 'publicationTagsColumn.source': 'garden' });
+  const options: Array<{ noRetryOnThrottle?: boolean }> = [];
+  f.ctx.Zotero.HTTP.request = async (_method, _url, requestOptions) => {
+    options.push(requestOptions);
+    return { status: 200, response: { results: [{ matched: true, labels: [] }] } };
+  };
   await f.run('B');
-  assert.deepEqual(options.map(o => o?.noRetryOnThrottle), [true, true]);
+  assert.deepEqual(options.map(o => o.noRetryOnThrottle), [true]);
 });
 
 test('Requests.get passes request options on to Zotero.HTTP.request', async () => {
@@ -241,6 +345,166 @@ test('Requests.get passes request options on to Zotero.HTTP.request', async () =
   vm.runInNewContext(await script(new URL('upstream/utils/requests.ts', root)), ctx);
   await new ctx.Requests().get('https://example.org/', 'json', { A: '1' }, true, { noRetryOnThrottle: true });
   assert.deepEqual({ ...seen[0], headers: { ...seen[0].headers } }, { responseType: 'json', headers: { A: '1' }, noRetryOnThrottle: true });
+});
+
+test('manual EasyScholar refreshes reach HTTP, coalesce in flight and recover after a malformed HTTP 200', async () => {
+  const f = await fixture();
+  const replies = [response({ sciif: 2 }), response({ sciif: 7 }), response({ sciif: 8 }),
+    { data: { officialRank: { all: [] } } }, response({ sciif: 9 })];
+  f.ctx.AbortSignal = AbortSignal;
+  f.ctx.window.fetch = async url => {
+    assert.equal(new URL(url).searchParams.get('publicationName'), 'Sleep');
+    return { status: 200, json: async () => replies.shift() };
+  };
+  f.ctx.Zotero.Promise = { delay: async () => {} };
+  for (const file of ['rateLimitedRequestScheduler', 'base']) {
+    vm.runInNewContext(await script(new URL(`upstream/utils/${file}.ts`, root)), f.ctx);
+  }
+  const current = () => f.ctx.spGetAutomaticJournalRanks(f.storage, 'Sleep')?.sciif;
+  await f.run('Sleep'); assert.equal(current(), '2');
+  await Promise.all([f.run('Sleep', 'settings'), f.run('Sleep', 'context-menu')]);
+  assert.equal(current(), '7');
+  await f.run('Sleep', 'column-click'); assert.equal(current(), '8');
+  const previous = f.ctx.spGetJournalLookup(f.storage, 'Sleep');
+  assert.equal(await f.run('Sleep', 'settings'), undefined);
+  assert.equal(current(), '8');
+  assert.equal(f.ctx.spGetJournalLookup(f.storage, 'Sleep'), previous);
+  await f.run('Sleep', 'context-menu');
+  assert.equal(current(), '9'); assert.equal(replies.length, 0);
+});
+
+test('a late automatic answer cannot overwrite an explicit refresh for the same journal', async () => {
+  const f = await fixture();
+  let finish!: (value: unknown) => void;
+  f.handlers.set('Sleep', () => new Promise(resolve => finish = resolve));
+  const pending = f.run('Sleep');
+  f.handlers.set('Sleep', () => response({ sciif: 6 }));
+  await f.run('Sleep', 'settings');
+  finish(response({ sciif: 3 })); await pending;
+  assert.equal(f.ctx.spGetAutomaticJournalRanks(f.storage, 'Sleep').sciif, '6');
+  assert.equal(f.ctx.spGetJournalHistory(f.storage, 'Sleep').length, 1);
+});
+
+test('changing EasyScholar credentials isolates cached fields, conflicts and partial replies without losing history or manual settings', async () => {
+  const oldKey = 'alpha-key-private', newKey = 'beta-key-private';
+  const f = await fixture({ 'easyscholar.secretKey': oldKey, 'publicationTagsColumn.aliases': JSON.stringify({ A: ['B'] }) });
+  f.setQuery('A', '', { sciif: '9' });
+  f.handlers.set('A', () => ({ data: {
+    officialRank: { all: { sciif: 2 } },
+    customRank: { rank: ['x&&&1'], rankInfo: [{ uuid: 'x', abbName: 'customList', oneRankText: 'Account A' }] }
+  } }));
+  f.handlers.set('B', () => response({ sciif: 3, sci: 'Q1' }));
+  await f.run('A');
+  const ranks = () => f.ctx.spGetAutomaticJournalRanks(f.storage, 'A');
+  const lookup = () => f.ctx.spGetJournalLookup(f.storage, 'A');
+  const previous = lookup();
+  assert.equal(previous.conflicts.length, 1);
+  assert.equal(ranks().customList, 'Account A[rank=1]');
+  f.values['easyscholar.secretKey'] = '  ' + oldKey + ' ';
+  for (let i = 0; i < 20; i++) f.ctx.spGetJournalQuery('Journal ' + i);
+  assert.equal(lookup(), previous);
+  assert.equal(f.ctx.hashCount(), 1);
+  f.values['easyscholar.secretKey'] = newKey;
+  assert.equal(lookup(), undefined); assert.equal(ranks(), undefined);
+  assert.equal(f.ctx.spGetJournalHistory(f.storage, 'A').length, 2);
+  f.values['easyscholar.secretKey'] = oldKey;
+  assert.equal(lookup(), previous);
+  f.values['easyscholar.secretKey'] = newKey;
+  f.handlers.set('A', () => response({ sciif: 8 })); f.handlers.set('B', refused(503));
+  await f.run('A', 'settings');
+  assert.deepEqual(plain(ranks()), { sciif: '8' });
+  assert.deepEqual(plain(lookup().failedNames), ['B']);
+  assert.equal(f.ctx.spGetJournalHistory(f.storage, 'A').length, 3);
+  assert.equal(manual.spManualRankRecord(f.values['publicationTagsColumn.manualRanks'], ['A'], normalize)?.fields.sciif, '9');
+  const serialized = JSON.stringify([previous, f.cache.get('A'), f.notices, f.ctx.spJournalPreferences().raw]);
+  assert.ok(!serialized.includes(oldKey) && !serialized.includes(newKey));
+
+  const reopened = await fixture(f.values);
+  reopened.cache.set('A', plain(f.cache.get('A')));
+  assert.equal(reopened.ctx.spGetAutomaticJournalRanks(reopened.storage, 'A').sciif, '8');
+  for (const key of [oldKey, '']) {
+    reopened.values['easyscholar.secretKey'] = key;
+    assert.equal(reopened.ctx.spGetAutomaticJournalRanks(reopened.storage, 'A'), undefined);
+  }
+});
+
+test('authenticated lookups leave legacy unscoped ratings out of partial refreshes', async () => {
+  for (const report of [false, true]) {
+    const f = await fixture({ 'publicationTagsColumn.aliases': JSON.stringify({ A: ['B'] }) });
+    const old = journals.spJournalQuery('A', { A: ['B'] }, '{}');
+    f.cache.set('A', { rank: { pku: 'Old', privateList: 'Legacy[rank=1]' },
+      ...(report ? { rankLookup: { ...old, conflicts: [], failedNames: [] } } : {}) });
+    assert.equal(f.ctx.spGetJournalLookup(f.storage, 'A'), undefined);
+    assert.equal(f.ctx.spGetAutomaticJournalRanks(f.storage, 'A'), undefined);
+    f.handlers.set('A', () => response({ sciif: 8 })); f.handlers.set('B', refused(503));
+    await f.run('A');
+    assert.deepEqual(plain(f.cache.get('A')!.rank), { sciif: '8' });
+  }
+});
+
+test('per-journal retry delays and provider pauses belong to the active account for both services', async () => {
+  for (const provider of ['easyscholar', 'garden']) for (const status of [401, 503]) {
+    const key = provider === 'garden' ? 'garden.apiKey' : 'easyscholar.secretKey';
+    const f = await fixture({ 'publicationTagsColumn.source': provider, [key]: 'first-key-private' });
+    f.handlers.set('Sleep', refused(status));
+    await f.run('Sleep'); await f.run('Sleep');
+    assert.deepEqual(f.calls, ['Sleep']);
+    const policy = f.ctx.publicationTagUpdateBackoff;
+    assert.doesNotMatch(JSON.stringify([...policy.retryAt.keys(), ...policy.pausedUntil.keys()]), /first-key-private/);
+    f.values[key] = 'second-key-private';
+    f.handlers.set('Sleep', () => provider === 'garden' ? { status: 200, response: {
+      results: [{ matched: true, labels: [{ name: 'IF', value: 8 }] }]
+    } } : response({ sciif: 8 }));
+    assert.equal(await f.run('Sleep'), 1);
+    assert.deepEqual(f.calls, ['Sleep', 'Sleep']);
+    assert.equal(f.ctx.spGetAutomaticJournalRanks(f.storage, 'Sleep')[provider === 'garden' ? 'IF' : 'sciif'], '8');
+    f.values[key] = 'first-key-private';
+    assert.equal(f.ctx.spGetAutomaticJournalRanks(f.storage, 'Sleep'), undefined);
+    await f.run('Sleep');
+    assert.deepEqual(f.calls, ['Sleep', 'Sleep']);
+  }
+});
+
+test('changing the account during a refresh ignores the old EasyScholar result', async () => {
+  const f = await fixture();
+  let finish!: (value: unknown) => void;
+  f.handlers.set('Sleep', () => new Promise(resolve => finish = resolve));
+  const pending = f.run('Sleep', 'settings');
+  f.values['easyscholar.secretKey'] = 'NEW';
+  f.handlers.set('Sleep', () => response({ sciif: 8 }));
+  await f.run('Sleep', 'settings');
+  finish(response({ sciif: 3 })); await pending;
+  assert.equal(f.ctx.spGetAutomaticJournalRanks(f.storage, 'Sleep').sciif, '8');
+});
+
+test('history keeps provider, name and metric years separate without copying stale or manual fields', async () => {
+  const f = await fixture({ 'publicationTagsColumn.aliases': JSON.stringify({ A: ['B'] }) });
+  f.setQuery('Original', 'A', { sciif: '10' });
+  f.handlers.set('A', () => response({ sciif: 4, sci: 'Q1' }));
+  f.handlers.set('B', () => response({ sciif: 2, ssci: 'Q3' }));
+  const snapshots = (): history.JournalSnapshot[] => f.ctx.spGetJournalHistory(f.storage, 'Original');
+  await f.run('Original'); await f.run('Original', 'settings');
+  assert.deepEqual(snapshots().map(entry => entry.name).join(','), 'A,B');
+  assert.equal(snapshots()[0].metricYear, undefined);
+  assert.ok(snapshots()[0].checkedAt);
+  assert.equal(snapshots()[0].rank.sciif, '4');
+  f.handlers.set('A', () => response({ sciif: 5 }));
+  f.handlers.set('B', () => { throw new Error('network'); });
+  await f.run('Original', 'settings');
+  assert.equal(f.ctx.spGetAutomaticJournalRanks(f.storage, 'Original').ssci, 'Q3');
+  assert.deepEqual(plain(snapshots().at(-1)!.rank), { sciif: '5' });
+  f.values['publicationTagsColumn.source'] = 'garden';
+  f.setQuery('Original', 'New');
+  f.handlers.set('New', () => ({ status: 200, response: { results: [{ matched: true,
+    labels: [{ name: 'IF', value: 1, metricYear: 2023 }, { name: 'JCR', value: '2', year: '2023' },
+      { name: '中科院 2025', value: '1区' }, { name: '5YIF', value: 1.1 }] }] } }));
+  await f.run('Original', 'settings');
+  assert.equal(snapshots().length, 6);
+  const garden = snapshots().filter(row => row.provider === 'garden');
+  assert.deepEqual(plain(garden.find(row => row.metricYear === 2023)!.rank), { IF: '1', JCR: 'Q2' });
+  assert.deepEqual(plain(garden.find(row => row.metricYear === 2025)!.rank), { '中科院 2025': '1区' });
+  assert.deepEqual(plain(garden.find(row => row.metricYear == null)!.rank), { '5YIF': '1.1' });
+  assert.equal(f.ctx.spGetAutomaticJournalRanks(f.storage, 'Original').JCR, 'Q2');
 });
 
 test('a lookup sharing a queued request that the backoff skipped stores nothing', async () => {
@@ -279,6 +543,7 @@ async function panel(f: Awaited<ReturnType<typeof fixture>>) {
   const dom = domFixture(); const parent = new dom.Element(), status = new dom.Element();
   const win: any = new dom.Element('window'); win.document = dom.document; dom.document.defaultView = win;
   dom.Element.prototype['scrollIntoView'] = () => {};
+  vm.runInNewContext(await script(new URL('app/journalHistory.ts', root)), f.ctx);
   vm.runInNewContext(await script(new URL('app/manualRanks.ts', root)), f.ctx);
   const stop = f.ctx.spRenderManualRanks(dom.document, parent, status);
   const input = label => parent.querySelectorAll('input').find(node => node.getAttribute('aria-label') === label)!;
@@ -308,6 +573,114 @@ test('journal settings save query-only records, fetch them immediately and show 
   await ui.click('Refresh journal ratings');
   assert.match(ui.status.textContent, /Save the query name/); assert.equal(f.calls.length, 2);
   ui.stop(); assert.equal(f.ctx.addon.api.openManualJournal, undefined);
+});
+
+test('history changes require the journal name to match the loaded journal', async () => {
+  const f = await fixture();
+  f.handlers.set('Sleep', () => response({ sciif: 4 }));
+  await f.run('Sleep');
+  const ui = await panel(f); f.ctx.addon.api.openManualJournal('Sleep');
+  ui.input('Metric year').value = '2023'; ui.input('IF').value = '2';
+  await ui.click('Add past ratings');
+  const original = plain(f.cache.get('Sleep'));
+  const title = ui.input('Journal name');
+  title.ownerDocument.defaultView.confirm = () => assert.fail('Stale history should not offer to delete a row');
+  title.value = 'Other';
+  ui.input('Metric year').value = '2022'; ui.input('IF').value = '1';
+  await ui.click('Add past ratings');
+  assert.match(ui.text(), /Load the journal name before saving/);
+  title.value = 'Sleep'; await ui.click('Edit'); ui.input('IF').value = '3';
+  title.value = 'Other'; await ui.click('Save changes');
+  ui.input('Set metric year').value = '2025'; await ui.click('Save');
+  await ui.click('Delete');
+  title.value = ''; await ui.click('Load'); await ui.click('Save changes');
+  assert.deepEqual(plain(f.cache.get('Sleep')), original);
+  assert.equal(f.cache.size, 1);
+  title.value = 'Other'; await ui.click('Load');
+  assert.equal(ui.input('Metric year').value, '');
+  ui.input('Metric year').value = '2024'; ui.input('IF').value = '5';
+  await ui.click('Add past ratings');
+  assert.equal(f.ctx.spGetJournalHistory(f.storage, 'Other')[0].rank.IF, '5');
+  ui.stop();
+});
+
+test('refreshing ratings and saving settings preserve unsaved history fields for the same journal', async () => {
+  const f = await fixture();
+  const ui = await panel(f); f.ctx.addon.api.openManualJournal('Sleep');
+  ui.input('Metric year').value = '2023'; ui.input('IF').value = '2';
+  f.handlers.set('Sleep', () => { throw new Error('network'); });
+  await ui.click('Refresh journal ratings');
+  assert.match(ui.status.textContent, /Journal lookup failed/);
+  assert.equal(ui.input('Metric year').value, '2023');
+  f.handlers.set('Sleep', () => response({ sciif: 4 }));
+  await ui.click('Refresh journal ratings');
+  assert.equal(ui.input('IF').value, '2');
+  await ui.click('Add past ratings');
+  await ui.click('Edit'); ui.input('IF').value = '3';
+  ui.input('Set metric year').value = '2024';
+  await ui.click('Save journal settings');
+  assert.equal(ui.input('Set metric year').value, '2024');
+  ui.input('Query journal name').value = 'Other';
+  f.handlers.set('Other', () => response({ sciif: 5 }));
+  await ui.click('Save journal settings');
+  assert.match(ui.text(), /Queried: Other/);
+  assert.equal(ui.input('IF').value, '3');
+  await ui.click('Save changes');
+  const entries: history.JournalSnapshot[] = f.ctx.spGetJournalHistory(f.storage, 'Sleep');
+  assert.equal(entries.length, 3);
+  assert.equal(entries.find(row => row.provider === 'manual')!.rank.IF, '3');
+  ui.stop();
+});
+
+test('failed journal writes preserve the previous report and an unsaved history form', async () => {
+  const f = await fixture();
+  f.handlers.set('Sleep', () => response({ sciif: 4 }));
+  await f.run('Sleep');
+  const previous = plain(f.cache.get('Sleep'));
+  let fail!: (reason: Error) => void;
+  const pending = new Promise<void>((_resolve, reject) => fail = reject);
+  const batches: string[][] = [];
+  f.storage.setAndFlush = async entries => { batches.push(entries.map(entry => entry.key)); await pending; };
+  const ui = await panel(f); f.ctx.addon.api.openManualJournal('Sleep');
+  ui.input('Metric year').value = '2023'; ui.input('IF').value = '2.5';
+  const saving = ui.click('Add past ratings');
+  await Promise.resolve();
+  assert.doesNotMatch(ui.text(), /Rating history saved/);
+  fail(new Error('Disk full')); await saving;
+  assert.match(ui.text(), /Disk full/);
+  assert.equal(ui.input('IF').value, '2.5');
+  f.handlers.set('Sleep', () => response({ sciif: 5 }));
+  await ui.click('Refresh journal ratings');
+  assert.match(ui.status.textContent, /Disk full/);
+  assert.deepEqual(plain(batches), [['rankHistory'], ['rank', 'rankLookup', 'rankHistory']]);
+  assert.deepEqual(plain(f.cache.get('Sleep')), previous);
+  ui.stop();
+});
+
+test('journal history lets users date an observation and edit past years independently of current ratings', async () => {
+  const f = await fixture();
+  f.handlers.set('Sleep', () => response({ sciif: 4.2, ssci: 'Q1' }));
+  await f.run('Sleep');
+  const ui = await panel(f); f.ctx.addon.api.openManualJournal('Sleep');
+  const snapshots = (): history.JournalSnapshot[] => f.ctx.spGetJournalHistory(f.storage, 'Sleep');
+  assert.match(ui.text(), /EasyScholar/);
+  assert.equal(ui.input('Set metric year').value, '');
+  ui.input('Set metric year').value = '2024'; await ui.click('Save');
+  assert.equal(snapshots()[0].assignedYear, 2024);
+  assert.equal(snapshots()[0].metricYear, undefined);
+  ui.input('Metric year').value = '2023';
+  ui.input('IF').value = '0'; ui.input('JCR quartile').value = 'Q5';
+  await ui.click('Add past ratings'); assert.equal(snapshots().length, 1);
+  ui.input('JCR quartile').value = 'q2'; await ui.click('Add past ratings');
+  assert.equal(snapshots().length, 2);
+  assert.deepEqual(plain(snapshots()[1]), { provider: 'manual', name: 'Sleep', metricYear: 2023, rank: { IF: '0', JCR: 'Q2' } });
+  await ui.click('Edit'); ui.input('IF').value = '3.5'; await ui.click('Save changes');
+  assert.equal(snapshots()[1].rank.IF, '3.5');
+  f.ctx.addon.api.openManualJournal('Other'); assert.doesNotMatch(ui.text(), /EasyScholar/);
+  f.ctx.addon.api.openManualJournal('Sleep'); assert.match(ui.text(), /3\.5/);
+  assert.equal(ui.input('Set metric year').value, '2024');
+  assert.equal(f.ctx.spGetAutomaticJournalRanks(f.storage, 'Sleep').sciif, '4.2');
+  ui.stop();
 });
 
 test('a lookup finishing after the settings journal changes leaves the current panel intact', async () => {

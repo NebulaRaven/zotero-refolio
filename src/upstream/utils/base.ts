@@ -1,10 +1,9 @@
-import { Requests } from "./requests.ts";
 import { RateLimitedRequestScheduler } from "./rateLimitedRequestScheduler.ts";
 import { getString, getErrorMessage } from "./locale.ts";
 import { getPref } from "./prefs.ts";
 import { getPublicationTagNotificationPolicy, PublicationTagUpdateBackoff } from "./publicationTagUpdatePolicy.ts";
-import { spMergeRanks } from "../../core/journals.ts";
-import { spGetJournalQuery,spGetAutomaticJournalRanks,spStoreJournalLookup } from "../../app/journalLookup.ts";
+import { spMergeRanks, spValidJournalResponse } from "../../core/journals.ts";
+import { spGetJournalQuery,spGetAutomaticJournalRanks,spJournalPreferences,spJournalStorageOpen,spStoreJournalLookup } from "../../app/journalLookup.ts";
 import { registerNotify } from "../platform/zotero/notifier.ts";
 import { findAnnotationColorName } from "../features/annotations/annotationColorNames.ts";
   export function adjustDialogLayout(dialog) {
@@ -117,7 +116,20 @@ import { findAnnotationColorName } from "../features/annotations/annotationColor
       });
     });
   }
-  export var requests = new Requests();
+  // Zotero.HTTP logs the URL and only masks a lowercase "key" parameter.
+  // EasyScholar requires "secretKey" in the query string.
+  export var easyScholar = {
+    async get(url: string): Promise<unknown> {
+      const response = await window.fetch(url, {
+        cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer",
+        redirect: "error", signal: AbortSignal.timeout(30_000)
+      });
+      if (response.status !== 200) {
+        throw Object.assign(new Error("EasyScholar request failed"), { status: response.status });
+      }
+      return response.json();
+    }
+  };
   export var PUBLICATION_REQUEST_INTERVAL_MS = 600;
   export var publicationRequestScheduler = new RateLimitedRequestScheduler(PUBLICATION_REQUEST_INTERVAL_MS, {
     now: () => Date.now(),
@@ -167,40 +179,48 @@ import { findAnnotationColorName } from "../features/annotations/annotationColor
   }
   export async function updatePublicationTags(localStorage, publicationTitle, trigger = "automatic") {
     if (!publicationTitle?.trim()) return 0;
-    if (trigger === "automatic" && getPref("publicationTagsColumn.automaticUpdates") === false) return 0;
+    const automatic = trigger === "automatic";
+    const enabled = () => !automatic || getPref("publicationTagsColumn.automaticUpdates") !== false;
+    if (!enabled()) return 0;
+    if (!spJournalStorageOpen(localStorage)) return;
     const notificationPolicy = getPublicationTagNotificationPolicy(trigger);
     let query;
     try { query = spGetJournalQuery(publicationTitle); }
     catch (error) { if (notificationPolicy.showError) window.alert(getErrorMessage(error)); return; }
     const garden = query.provider === "garden";
-    const apiKey = String(getPref(garden ? "garden.apiKey" : "easyscholar.secretKey") || "").trim();
+    const currentKey = () => String(getPref(garden ? "garden.apiKey" : "easyscholar.secretKey") || "").trim();
+    const apiKey = currentKey();
     if (!apiKey && !garden) {
       if (notificationPolicy.showError || trigger === "settings") window.alert(getString("ui-enter-api-key", { args: { provider: "EasyScholar" } }));
       return;
     }
     if (!apiKey && garden && !notificationPolicy.showResult) return;
-    // Manual updates ignore the backoff. Automatic requests check it again when they leave the
-    // request queue: a provider that throttled meanwhile must not receive the rest of the queue.
-    const automatic = trigger === "automatic";
-    const account = `${query.provider}:${apiKey}`;
-    const backedOff = () => automatic && !publicationTagUpdateBackoff.allows(query, account);
-    if (backedOff()) return;
+    const account = spJournalPreferences().account ?? query.provider;
+    // An explicit refresh can write a newer report while an automatic request is waiting.
+    const initialReport = automatic && localStorage.get({ key: publicationTitle }, "rankLookup");
+    const isCurrent = () => spJournalStorageOpen(localStorage) && enabled() && currentKey() === apiKey
+      && query.identity === spGetJournalQuery(publicationTitle).identity
+      && (!automatic || initialReport === localStorage.get({ key: publicationTitle }, "rankLookup"));
+    const canStart = () => isCurrent() && (!automatic || publicationTagUpdateBackoff.allows(query, account));
     const skipped = PublicationTagUpdateBackoff.skipped;
     // Zotero retries a 429 for up to an hour unless told not to; the backoff below handles throttling instead.
     const requestOptions = { noRetryOnThrottle: true };
     const responses: Parameters<typeof spMergeRanks>[0] = [], failedNames: string[] = [];
     let lastError, refused = false;
     for (const name of query.names) {
-      if (localStorage.disposed || query.identity !== spGetJournalQuery(publicationTitle).identity) return;
+      if (!canStart()) return;
       try {
         // Manual requests get their own queue entries so they never share a dropped automatic one.
-        const response = await publicationRequestScheduler.run(`${query.provider}:${automatic ? "" : "manual:"}${name}`, () => backedOff() ? skipped : garden
-          ? getGardenJournalRank(name, apiKey, requestOptions)
-          : requests.get(`https://www.easyscholar.cc/open/getPublicationRank?secretKey=${encodeURIComponent(apiKey)}&publicationName=${encodeURIComponent(name)}`, "json", {}, true, requestOptions));
-        if (response === skipped) return;
-        if (!response?.data?.officialRank) throw new Error("Journal service returned an invalid response.");
+        const response = await publicationRequestScheduler.run(JSON.stringify([account, automatic, name]), () => {
+          if (!canStart()) return skipped;
+          if (garden) return getGardenJournalRank(name, apiKey, requestOptions);
+          return easyScholar.get(`https://www.easyscholar.cc/open/getPublicationRank?secretKey=${encodeURIComponent(apiKey)}&publicationName=${encodeURIComponent(name)}`);
+        }, skipped);
+        if (response === skipped || !isCurrent()) return;
+        if (!spValidJournalResponse(response)) throw new Error("Journal service returned an invalid response.");
         responses.push({ name, response });
       } catch (error) {
+        if (!isCurrent()) return;
         lastError = error; failedNames.push(name);
         if (publicationTagUpdateBackoff.recordProviderStatus(account, getHTTPStatus(error))) refused = true;
       }
@@ -218,7 +238,7 @@ import { findAnnotationColorName } from "../features/annotations/annotationColor
       const previous = spGetAutomaticJournalRanks(localStorage, publicationTitle);
       if (previous && typeof previous === "object") result.rank = { ...previous, ...result.rank };
     }
-    if (!await spStoreJournalLookup(localStorage, publicationTitle, query, result, failedNames, trigger)) return;
+    if (!await spStoreJournalLookup(localStorage, publicationTitle, query, result, failedNames, trigger, responses, isCurrent)) return;
     if (notificationPolicy.showResult && !result.conflicts.length) {
       const popup = new ztoolkit.ProgressWindow(getString("ui-feature-publicationTagsColumn"), { closeTime: 5000 }).show();
       popup.createLine({ text: publicationTitle, type: "default" });
@@ -237,11 +257,15 @@ import { findAnnotationColorName } from "../features/annotations/annotationColor
     });
     if (res.status !== 200) throw Object.assign(new Error("Garden request failed"), { status: res.status });
     const result = res.response?.results?.[0];
-    if (!result || (result.matched && !Array.isArray(result.labels))) throw new Error("Garden returned an invalid response.");
-    const all = Object.fromEntries((result.matched ? result.labels : [])
-      .filter(label => typeof label.value === "string" || typeof label.value === "number")
-      .map(label => [label.name, label.value]));
-    return { data: { officialRank: { all } } };
+    if (typeof result?.matched !== "boolean" || (result.matched && !Array.isArray(result.labels))) {
+      throw new Error("Garden returned an invalid response.");
+    }
+    const labels = (result.matched ? result.labels : []).filter(label =>
+      typeof label?.name === "string" && label.name.trim() && (typeof label.value === "string" || typeof label.value === "number"));
+    if (result.matched && result.labels.length && !labels.length) throw new Error("Garden returned invalid labels.");
+    const all = Object.fromEntries(labels.map(label => [label.name, label.value]));
+    const metricYears = Object.fromEntries(labels.map(label => [label.name, label.metricYear ?? label.year]));
+    return { data: { officialRank: { all, metricYears } } };
   }
   export function addColorNameTag() {
     let active = true;

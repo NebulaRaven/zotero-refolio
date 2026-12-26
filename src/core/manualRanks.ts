@@ -36,12 +36,21 @@ export function spEffectiveRanks(automatic: RankValues | undefined, record?: Pic
   return result;
 }
 
+export function spJournalQuartile(value: string | number): string | undefined {
+  const match = /^Q?([1-4])$/i.exec(String(value).trim());
+  return match ? `Q${match[1]}` : undefined;
+}
+
 export function spValidateManualRank(field: string, raw: unknown): string {
   const value = String(raw).trim();
   if (!field.trim() || ["__proto__", "prototype", "constructor"].includes(field)) throw new Error("ui-error-invalid-field-name");
   if (!value) throw new Error("ui-error-rank-value");
   if (["sciif", "sciif5", "IF", "5YIF", "JCI", "jci", "复合影响因子"].includes(field) && (!Number.isFinite(Number(value)) || Number(value) < 0)) {
     throw new Error("ui-error-impact-factor-nonnegative");
+  }
+  if (field === "JCR") {
+    const quartile = spJournalQuartile(value);
+    if (quartile) return quartile;
   }
   if (["sci", "ssci", "JCR"].includes(field) && !/^(Q[1-4]|SCI|SSCI)$/i.test(value)) throw new Error("ui-error-quartile");
   return ["sci", "ssci", "JCR"].includes(field) ? value.toUpperCase() : value;

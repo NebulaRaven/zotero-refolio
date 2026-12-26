@@ -50,7 +50,13 @@
 #stylepersonal-settings .sp-rank-table th { color: var(--fill-secondary, GrayText); font-weight: normal; }
 #stylepersonal-settings .sp-rank-table :is(th, td) { padding: 4px 6px 4px 0; text-align: start; }
 #stylepersonal-settings .sp-rank-table :is(input, .sp-select) { width: 100%; }
-#stylepersonal-settings .sp-journal-conflicts td { white-space: pre-line; overflow-wrap: anywhere; vertical-align: top; }
+#stylepersonal-settings :is(.sp-journal-conflicts, .sp-journal-history) td { white-space: pre-line; overflow-wrap: anywhere; vertical-align: top; }
+#stylepersonal-settings .sp-journal-history table { font-variant-numeric: tabular-nums; }
+#stylepersonal-settings .sp-journal-history .sp-rank-table td input { width: 6em; margin-inline: 0; }
+#stylepersonal-settings .sp-journal-history :is(td, th):nth-child(2) { min-width: 3em; white-space: nowrap; }
+#stylepersonal-settings .sp-journal-history td button { display: block; margin-block-start: 4px; }
+#stylepersonal-settings .sp-history-fields { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
+#stylepersonal-settings .sp-history-fields input { display: block; width: 7em; }
 @media (max-width: 560px) {
   #stylepersonal-settings .sp-field { grid-template-columns: minmax(0, 1fr); }
 }

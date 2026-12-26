@@ -6,7 +6,7 @@ import fs from 'node:fs/promises';
 import vm from 'node:vm';
 import { spFilterGraph, spSharedGraph } from '../src/core/graph.ts';
 import { spNormalizeJournalName, spPublicationNames, spJournalQuery } from '../src/core/journals.ts';
-import { spManualRankRecord, spReadManualRanks, spSaveManualRankRecord, spEffectiveRanks, spValidateManualRank } from '../src/core/manualRanks.ts';
+import { spManualRankRecord, spReadManualRanks, spSaveManualRankRecord, spEffectiveRanks, spValidateManualRank, spJournalQuartile } from '../src/core/manualRanks.ts';
 import { spFeatureDefinitions, spRetiredPreferences } from '../src/core/features.ts';
 import { spGenealogyRelations, spGenealogyGraph, SPGenealogyClient } from '../src/core/genealogy.ts';
 
@@ -193,11 +193,50 @@ test('actual journal columns render manual values while still fetching missing a
     registerColumn: async (key, provider) => columns.set(key, provider) };
   await ctx.ItemTree.prototype.publicationTags.call(host);
   await ctx.ItemTree.prototype.IF.call(host);
-  assert.equal(columns.get('publicationTags')({}).data.pku, '北核');
+  assert.equal(columns.get('publicationTags')({}).data.ranks.pku, '北核');
   assert.equal(columns.get('IF')({}).data, '0'); assert.equal(queued, 2);
   cache = { sciif: '5', sci: 'Q2' };
-  assert.equal(columns.get('publicationTags')({}).data.sci, 'Q2');
+  assert.equal(columns.get('publicationTags')({}).data.ranks.sci, 'Q2');
   assert.equal(columns.get('IF')({}).data, '0'); assert.equal(queued, 2);
+});
+test('Garden fills both IF choices and the default sort, and renders numeric and manual quartiles identically', async () => {
+  const prefs: Record<string, unknown> = {};
+  vm.runInNewContext(await fs.readFile(new URL('../addon/prefs.js', import.meta.url), 'utf8'),
+    { pref: (key, value) => prefs[key.replace('extensions.zotero.stylepersonal.', '')] = value });
+  prefs['publicationTagsColumn.source'] = 'garden';
+  const colors: string[] = [], labels: string[] = [];
+  const ctx: vm.Context = { getPref: key => prefs[key], getString: testGetString, spPublicationNames, spNormalizeJournalName, spJournalQuery,
+    spManualRankRecord, spReadManualRanks, spEffectiveRanks, spJournalQuartile, getPublicationTitle: () => 'Sleep',
+    import_dayjs: { default: { extend() {}, locale() {} } }, import_relativeTime: {}, import_utc: {}, getDayjsLocale: () => 'en',
+    Zotero: { locale: 'en' }, config: { addonRef: 'stylepersonal' }, document: {},
+    ColorRNA_default: class { constructor(color) { colors.push(color); } rgb() { return [0, 0, 0]; } HSL() { return [0, 0, 0]; } },
+    ztoolkit: { UI: { createElement: (_doc, _tag, options) => labels.push(options.properties.innerText) } } };
+  for (const file of ['app/journalLookup.ts', 'app/manualRanks.ts', 'upstream/utils/garden.ts', 'upstream/features/item-tree/itemTreeColumns.ts']) {
+    vm.runInNewContext(await script(new URL('../src/' + file, import.meta.url)), ctx);
+  }
+  const columns = new Map(), cache = { IF: '2.8', '5YIF': '3.2', JCR: '1' };
+  const host = { localStorage: { lock: { promise: Promise.resolve() }, get: (_item, field) => field === 'rank' ? cache : undefined },
+    patchSetting() {}, patchItemBox() {}, registerColumn: async (key, read, render) => columns.set(key, { read, render }) };
+  await ctx.ItemTree.prototype.publicationTags.call(host); await ctx.ItemTree.prototype.IF.call(host);
+  const tags = columns.get('publicationTags'), impact = columns.get('IF');
+  assert.equal(impact.read({}).data, '2.8');
+  prefs['IFColumn.field'] = 'sciif5'; assert.equal(impact.read({}).data, '3.2');
+  const first = tags.read({}).sortIndex;
+  cache.JCR = 'Q3'; assert.notEqual(tags.read({}).sortIndex, first);
+  cache.JCR = 'Q1'; assert.equal(tags.read({}).sortIndex, first);
+  cache.IF = '2.6'; assert.notEqual(tags.read({}).sortIndex, first);
+  prefs['publicationTagsColumn.gardenFields'] = 'JCR';
+  prefs['publicationTagsColumn.textColor'] = '#fff';
+  const span = { addEventListener() {}, appendChild() {}, querySelector: () => true };
+  for (const value of ['1', 'Q1', 'q1']) {
+    cache.JCR = value; tags.render(span, tags.read({}).data, -1);
+  }
+  prefs['publicationTagsColumn.manualRanks'] = JSON.stringify(spSaveManualRankRecord('{}', ['Sleep'], { JCR: 'q2', '5YIF': '0' }, normalize));
+  tags.render(span, tags.read({}).data, -1);
+  assert.equal(impact.read({}).data, '0');
+  assert.deepEqual(labels, ['JCR Q1', 'JCR Q1', 'JCR Q1', 'JCR Q2']);
+  const [q1, q2] = String(prefs['publicationTagsColumn.rankColors']).split(/,\s*/);
+  assert.deepEqual(colors, [q1, q1, q1, q2]);
 });
 test('the IF column shares the publication tag update gate, so each title has one pending automatic lookup', async () => {
   const prefs = { 'publicationTagsColumn.sortBy': 'sci', 'publicationColumn.fields': 'publicationTitle', 'IFColumn.field': 'sciif' };

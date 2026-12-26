@@ -3,7 +3,8 @@
       await itemTree.ready;
       return itemTree;
     } catch (error) {
-      itemTree.destroy();
+      try { await itemTree.destroy(); }
+      catch (cleanupError) { throw new AggregateError([error, cleanupError], "Item tree initialization and cleanup failed"); }
       throw error;
     }
   }
@@ -27,9 +28,11 @@
     return async () => {
       active = false;
       detachHost?.();
-      itemTree.destroy();
-      await ready;
-      if (context.addon.api.itemTreeReady === ready) delete context.addon.api.itemTreeReady;
+      try { await itemTree.destroy(); }
+      finally {
+        await ready;
+        if (context.addon.api.itemTreeReady === ready) delete context.addon.api.itemTreeReady;
+      }
     };
   }
   export async function startItemTreeContributions(contributions, onFailure: (failure: { id: string; error: unknown }) => void = () => {}, shouldContinue = () => true) {

@@ -1,3 +1,14 @@
+  import { spJournalQuartile } from "../../core/manualRanks.ts";
+
+  // The column preferences use the original EasyScholar field names across providers.
+  export function gardenMetricField(field: string): string {
+    switch (field) {
+      case "sciif": return "IF";
+      case "sciif5": return "5YIF";
+      case "sci": return "JCR";
+      default: return field;
+    }
+  }
   export function ifRank(n) {
     if (n >= 20) {
       return 1;
@@ -39,11 +50,8 @@
       };
     },
     JCR(v) {
-      return {
-        rank: Number(v) || 4,
-        key: "SCI",
-        value: `Q${v}`
-      };
+      const quartile = spJournalQuartile(v);
+      return { rank: quartile ? Number(quartile[1]) : 5, key: "JCR", value: quartile ?? String(v) };
     },
     "中科院 2025"(v) {
       const rank = zoneRank(v);
