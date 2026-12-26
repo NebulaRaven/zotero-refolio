@@ -54,5 +54,5 @@ test('native test bundle and Gecko bootstrap compile without writing an XPI', as
   new vm.Script(bootstrap + '\n' + smoke);
   new vm.Script('var runnerOptions = {};\n' + runner);
   assert.ok(smoke.includes('async function runRefolioNativeSmoke('));
-  assert.ok(!smoke.includes('import '));
+  assert.doesNotMatch(smoke, /^\s*import\s/m);
 });

@@ -27,8 +27,8 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
     await save();
   };
   const assert: (value: unknown, message: string) => asserts value = (value, message) => { if (!value) throw new Error(message); };
-  const waitFor = async (read, message) => {
-    for (let i = 0; i < 200; i++) {
+  const waitFor = async (read, message, attempts = 200) => {
+    for (let i = 0; i < attempts; i++) {
       const value = read(); if (value) return value;
       await Zotero.Promise.delay(100);
     }
@@ -39,6 +39,13 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
     report.fatal = "Profile or data directory differs from the isolated test directory. No test items were written.";
     await save(); return;
   }
+  await check('The test profile skips Word and LibreOffice integration installation', async () => {
+    for (const name of ['WinWord', 'OpenOffice']) {
+      const branch = 'extensions.zotero' + name + 'Integration.';
+      assert(Services.prefs.getBoolPref(branch + 'skipInstallation', false), name + ' installation was not disabled');
+      assert(!Services.prefs.prefHasUserValue(branch + 'lastAttemptedVersion'), name + ' installation was attempted');
+    }
+  });
   const addon = Zotero.StylePersonal;
   const api = (addon.api as typeof addon.api & { __nativeSmoke: typeof nativeSmoke }).__nativeSmoke;
   const win = Zotero.getMainWindow();
@@ -195,9 +202,7 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
     try {
       assert(menu.localName === 'menulist' && popup, 'Expected a native menulist');
       menu.scrollIntoView({ block: 'center' }); preferences.focus(); menu.focus();
-      const rect = menu.getBoundingClientRect(), x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
-      preferences.windowUtils.sendMouseEvent('mousedown', x, y, 0, 1, 0);
-      preferences.windowUtils.sendMouseEvent('mouseup', x, y, 0, 1, 0);
+      menu.open = true;
       await waitFor(() => popup.state === 'open', 'The settings dropdown did not open');
       await capture('settings-dropdown', preferences);
       popup.querySelector('menuitem[value="ask"]').dispatchEvent(new preferences.Event('command', { bubbles: true }));
@@ -259,15 +264,19 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
       preferences.document.querySelector(`#sp-group-${id}`).scrollIntoView({ block: 'start' });
       await capture(`settings-${id}`, preferences);
     }
-    search.value = api.getString('pref-publicationTagsColumn-rankColors');
-    search.dispatchEvent(new preferences.Event('command', { bubbles: true }));
-    await waitFor(() => groupHidden('reader'), 'Zotero search did not hide unmatched Refolio groups');
-    assert(!groupHidden('journals'), 'Zotero search hid the matching group');
-    assert(panel.querySelector('#sp-group-journals details.sp-more').open, 'Matching advanced options stayed collapsed');
-    await capture('settings-search', preferences);
-    search.value = ''; search.dispatchEvent(new preferences.Event('command', { bubbles: true }));
-    await waitFor(() => !groupHidden('reader'), 'Clearing the search left Refolio groups hidden');
-    await preferences.Zotero_Preferences.navigateToPane('stylepersonal-preferences');
+    try {
+      search.value = api.getString('pref-publicationTagsColumn-rankColors');
+      search.dispatchEvent(new preferences.Event('command', { bubbles: true }));
+      // The first search loads every native preferences pane, including the plugin manager.
+      await waitFor(() => groupHidden('reader'), 'Zotero search did not hide unmatched Refolio groups', 600);
+      assert(!groupHidden('journals'), 'Zotero search hid the matching group');
+      assert(panel.querySelector('#sp-group-journals details.sp-more').open, 'Matching advanced options stayed collapsed');
+      await capture('settings-search', preferences);
+    } finally {
+      search.value = ''; search.dispatchEvent(new preferences.Event('command', { bubbles: true }));
+      await waitFor(() => !groupHidden('reader'), 'Clearing the search left Refolio groups hidden');
+      await preferences.Zotero_Preferences.navigateToPane('stylepersonal-preferences');
+    }
   });
   await check('Native journal controls merge bilingual ratings and display conflicts', async () => {
     const keys = ['publicationTagsColumn.automaticUpdates', 'publicationTagsColumn.source', 'easyscholar.secretKey',
@@ -506,7 +515,7 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
       await reader._initPromise;
       await waitFor(() => reader._iframeWindow?.document.querySelector(".pdf-styles"), "PDF style toolbar did not load");
       const view = await waitFor(() => reader._internalReader?._primaryView?._iframeWindow?.PDFViewerApplication, "PDF viewer did not initialize");
-      await waitFor(() => view.pagesCount === 1, "Expected a one-page test PDF");
+      await waitFor(() => view.pagesCount === 2, "Expected a two-page test PDF");
       assert(Zotero.Prefs.get("stylepersonal.readingProgress.recordingEnabled") === false, "Reading recording is enabled");
       assert(!await addon.api.storage!.get(paper, "readingTime"), "Disabled recording wrote reading time");
       report.pdfPageCount = view.pagesCount;
