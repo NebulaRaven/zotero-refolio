@@ -1,6 +1,8 @@
 import { getString, getErrorMessage } from "../upstream/utils/locale.ts";
 import { spElement,spLoadUIStyles,spSelect,spSelectOptions } from "./ui.ts";
-import { spFetchCitationRelations } from "./citations.ts";
+import { spCancelCitationUpdate, spFetchCitationRelations, spObserveCitationUpdate } from "./citations.ts";
+import { getFirstSelectedLibraryID } from "../upstream/utils/zoteroSelection.ts";
+import { spBuildCitationAnalysis } from "./citationAnalysis.ts";
 import { getPref,setPref } from "../upstream/utils/prefs.ts";
 import { spFilterGraph } from "../core/graph.ts";
 import { spBuildGenealogyControls } from "./genealogy.ts";
@@ -33,21 +35,46 @@ export function spBuildGraphControls(view, container) {
   }
   const actions = create("div", container); actions.className = "sp-graph-actions";
   actions.setAttribute("role", "toolbar"); actions.setAttribute("aria-label", getString("ui-graph-actions"));
-  let fetchCitations, addCitation;
+  let fetchCitations, addCitation, manageCitations, updateScope;
   if (view.modeFunction.citations) {
+    updateScope = create("label", actions, getString("ui-citations-update-scope"));
+    const range = spSelect(doc, updateScope);
+    range.setAttribute("aria-label", getString("ui-citations-update-scope"));
+    spSelectOptions(range, [
+      ["selected", getString("ui-selected-items")], ["view", getString("ui-current-view")],
+      ["library", getString("ui-citations-whole-library")], ["resume", getString("ui-citations-resume")]
+    ]);
     fetchCitations = create("button", actions, getString("ui-fetch-citations")); fetchCitations.type = "button";
     fetchCitations.addEventListener("click", () => run(async () => {
       if (fetchCitations.disabled) return;
       fetchCitations.disabled = true;
-      try { await spFetchCitationRelations(); }
+      const scope = range.value === "view" || range.value === "library" || range.value === "resume" ? range.value : "selected";
+      try {
+        const libraryID = getFirstSelectedLibraryID(view.libraryView?.collectionsView);
+        if (!libraryID) throw new Error("ui-error-citations-read-only");
+        const host = view.libraryView?.itemsView ?? ZoteroPane;
+        const rows = scope === "selected" ? host.getSelectedItems() : scope === "view" ? host.getSortedItems() : undefined;
+        const itemIDs = rows?.filter(item => item.libraryID === libraryID && item.isRegularItem?.() && !item.deleted).map(item => item.id);
+        await spFetchCitationRelations({ libraryID, itemIDs, scope, isCurrent: () => view.active && getFirstSelectedLibraryID(view.libraryView?.collectionsView) === libraryID });
+      }
       finally { if (view.active) fetchCitations.disabled = false; }
     }));
+    const cancel = create("button", actions, getString("ui-citations-pause")); cancel.type = "button";
+    cancel.addEventListener("click", spCancelCitationUpdate);
+    view.cleanups.push(spObserveCitationUpdate((active, library) => {
+      if (active) cancel.textContent = getString("ui-citations-pause") + " · " + library;
+      cancel.hidden = !active;
+      fetchCitations.disabled = range.disabled = active;
+    }));
     addCitation = create("button", actions, getString("ui-add-citation")); addCitation.type = "button";
-    addCitation.addEventListener("click", () => run(() => manualCitations!.open()));
+    addCitation.addEventListener("click", () => run(() => { citationAnalysis!.close(); return manualCitations!.open(); }));
+    manageCitations = create("button", actions, getString("ui-citations-manage")); manageCitations.type = "button";
+    manageCitations.addEventListener("click", () => run(() => { citationAnalysis!.close(); return manualCitations!.manage(); }));
   }
   const fit = create("button", actions, getString("ui-fit")); fit.type = "button";
   fit.addEventListener("click", () => view.fitGraph());
   const manualCitations = view.modeFunction.citations ? spBuildManualCitationControls(view, container) : undefined;
+  const citationAnalysis = manualCitations ? spBuildCitationAnalysis(view, container, manualCitations.close) : undefined;
   const filters = create("div", container); filters.className = "sp-graph-filters";
   const select = (label, choices) => {
     const row = create("label", filters, label); const input = spSelect(doc, row);
@@ -72,9 +99,10 @@ export function spBuildGraphControls(view, container) {
       button.setAttribute("aria-selected", String(mode === view.mode)); button.tabIndex = mode === view.mode ? 0 : -1;
     }
     const literature = view.mode && view.mode !== "genealogy"; filters.hidden = !literature;
-    if (fetchCitations) fetchCitations.hidden = addCitation.hidden = view.mode !== "citations";
+    if (fetchCitations) updateScope.hidden = fetchCitations.hidden = addCitation.hidden = manageCitations.hidden = view.mode !== "citations";
     fit.disabled = !view.mode;
     manualCitations?.sync();
+    citationAnalysis?.sync();
     scope.value = getPref("graphView.scope") || "selected"; depth.value = getPref("graphView.depth") || "1";
     minYear.value = getPref("graphView.minYear") || ""; maxYear.value = getPref("graphView.maxYear") || "";
     isolated.checked = Boolean(getPref("graphView.hideIsolated")); depth.disabled = scope.value === "all";
@@ -93,6 +121,7 @@ export function spBuildGraphControls(view, container) {
   view.status = create("p", container); view.status.className = "sp-graph-status"; view.status.setAttribute("role", "status");
   view.tooltip = create("div", container); view.tooltip.className = "sp-graph-tooltip"; view.tooltip.hidden = true;
   view.syncControls = sync;
+  view.refreshCitationPanels = () => manualCitations?.refresh() ?? citationAnalysis?.refresh();
   modes.addEventListener("keydown", event => {
     const buttons = [...modeButtons.values()].filter(button => !button.hidden);
     const index = buttons.indexOf(doc.activeElement);

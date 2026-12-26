@@ -30,7 +30,9 @@ export function spNormalizeDOI(value: unknown): string {
   return /^10\.\d{4,9}\/\S+$/i.test(text) ? text.toLowerCase() : "";
 }
 
-export function spCitationGraph(items: GraphItem[], references: ReadonlyMap<string, string[]>, manual: ReadonlyMap<string, string[]> = new Map()): GraphData & { citationEdges: GraphEdge[] } {
+export function spCitationGraph(items: GraphItem[], references: ReadonlyMap<string, string[]>,
+  manual: ReadonlyMap<string, string[]> = new Map(), ignored: ReadonlyMap<string, string[]> = new Map()
+): GraphData & { citationEdges: GraphEdge[] } {
   const nodes: Record<string, GraphNode> = {};
   const byDOI = new Map<string, GraphItem[]>();
   const byKey = new Map<string, GraphItem>();
@@ -52,7 +54,14 @@ export function spCitationGraph(items: GraphItem[], references: ReadonlyMap<stri
       nodes[item.id].links[target.id] = true;
       edges.push({ source: item.id, target: target.id });
     };
-    for (const target of targets) for (const match of byDOI.get(target) || []) link(match);
+    // Ignore one directed Crossref match, never an independent manual record or another copy of the same DOI.
+    const excluded = ignored.get(`${item.libraryID}/${item.key}`);
+    for (const target of targets) {
+      if (target === doi) continue;
+      for (const match of byDOI.get(target) || []) {
+        if (!match.key || !excluded?.includes(match.key)) link(match);
+      }
+    }
     for (const key of manual.get(`${item.libraryID}/${item.key}`) || []) {
       link(byKey.get(`${item.libraryID}/${key}`));
     }
@@ -76,6 +85,39 @@ export function spSharedGraph<T extends Pick<GraphItem, "id">>(items: T[], value
   return { nodes };
 }
 
+// A view replaces its raw graph when the library changes. Only retain the last year
+// range per snapshot so browsing different ranges doesn't retain multiple copies.
+interface Neighbourhood {
+  min: number | null;
+  max: number | null;
+  adjacent: Map<string, Set<string>>;
+  outgoing?: Map<string, number[]>;
+}
+const neighbourhoods = new WeakMap<GraphData, Neighbourhood>();
+function neighbourhood(graph: GraphData, min: number | null, max: number | null): Neighbourhood {
+  const cached = neighbourhoods.get(graph);
+  if (cached && cached.min === min && cached.max === max) return cached;
+  const source = graph.nodes;
+  const adjacent = new Map<string, Set<string>>();
+  for (const id of Object.keys(source)) {
+    const { year, hub } = source[id];
+    if (hub || (min === null && max === null) || (typeof year === "number" && Number.isInteger(year)
+      && (min === null || year >= min) && (max === null || year <= max))) adjacent.set(id, new Set());
+  }
+  for (const [id, neighbours] of adjacent) for (const other of Object.keys(source[id].links || {})) {
+    if (adjacent.has(other) && id !== other) { neighbours.add(other); adjacent.get(other)!.add(id); }
+  }
+  const outgoing = graph.citationEdges ? new Map<string, number[]>() : undefined;
+  graph.citationEdges?.forEach((edge, i) => {
+    const key = String(edge.source);
+    if (!outgoing!.has(key)) outgoing!.set(key, []);
+    outgoing!.get(key)!.push(i);
+  });
+  const index = { min, max, adjacent, outgoing };
+  neighbourhoods.set(graph, index);
+  return index;
+}
+
 // Neighbourhood distance ignores edge direction; the displayed edges retain it.
 // Hubs stand for a shared value, so crossing one costs no depth level: papers sharing a tag stay one step apart.
 export function spFilterGraph(graph: GraphData, seeds: NodeID[], { scope = "selected", depth = 1, minYear = "", maxYear = "", hideIsolated = false }: GraphFilter = {}): GraphData {
@@ -85,17 +127,10 @@ export function spFilterGraph(graph: GraphData, seeds: NodeID[], { scope = "sele
   if ((min !== null && !Number.isInteger(min)) || (max !== null && !Number.isInteger(max)) || (min !== null && max !== null && min > max)) {
     throw new Error("ui-error-invalid-year-range");
   }
-  const eligible = new Set(Object.keys(source).filter(id => {
-    const year = source[id].year;
-    if (source[id].hub || (min === null && max === null)) return true;
-    return typeof year === "number" && Number.isInteger(year) && (min === null || year >= min) && (max === null || year <= max);
-  }));
-  const adjacent = new Map([...eligible].map(id => [id, new Set<string>()]));
-  for (const id of eligible) for (const other of Object.keys(source[id].links || {})) {
-    if (eligible.has(other) && id !== other) { adjacent.get(id)!.add(other); adjacent.get(other)!.add(id); }
-  }
-  const selected = new Set(seeds.map(String).filter(id => eligible.has(id)));
-  const visible = scope === "all" ? new Set(eligible) : new Set(selected);
+  if (scope !== "all" && !seeds.length) return { ...graph, nodes: {}, citationEdges: graph.citationEdges && [] };
+  const { adjacent, outgoing } = neighbourhood(graph, min, max);
+  const selected = new Set(seeds.map(String).filter(id => adjacent.has(id)));
+  const visible = scope === "all" ? new Set(adjacent.keys()) : new Set(selected);
   if (scope !== "all") {
     const levels = Math.max(1, Math.min(2, Number(depth) || 1));
     let frontier = [...selected];
@@ -124,7 +159,12 @@ export function spFilterGraph(graph: GraphData, seeds: NodeID[], { scope = "sele
   const nodes = Object.fromEntries([...visible].map(id => [id, {
     ...source[id], links: Object.fromEntries(Object.entries(source[id].links || {}).filter(([other]) => visible.has(other) && other !== id))
   }]));
-  return { ...graph, nodes, citationEdges: graph.citationEdges?.filter(edge => visible.has(String(edge.source)) && visible.has(String(edge.target))) };
+  const edges = graph.citationEdges;
+  const citationEdges = edges && outgoing && visible.size * 4 < adjacent.size
+    ? [...visible].flatMap(id => outgoing.get(id) || []).sort((a, b) => a - b)
+      .map(i => edges[i]).filter(edge => visible.has(String(edge.target)))
+    : edges?.filter(edge => visible.has(String(edge.source)) && visible.has(String(edge.target)));
+  return { ...graph, nodes, citationEdges };
 }
 
 export class SPCitationClient {
@@ -143,7 +183,7 @@ export class SPCitationClient {
     doi = spNormalizeDOI(doi);
     if (!doi) return Promise.reject(new Error("ui-error-invalid-doi"));
     const cached = this.cache.get(doi);
-    if (cached && this.now() - cached.at < 86400000) return Promise.resolve(cached.references);
+    if (cached && SPCitationClient.isFresh(cached, this.now())) return Promise.resolve(cached.references);
     if (this.inFlight.has(doi)) return this.inFlight.get(doi)!;
     const pending = this.queue.catch(() => {}).then(async () => {
       if (signal?.aborted) throw new Error("ui-error-citation-cancelled");
@@ -151,6 +191,7 @@ export class SPCitationClient {
       if (signal?.aborted) throw new Error("ui-error-citation-cancelled");
       this.lastStart = this.now();
       const response = await this.request(`https://api.crossref.org/works/${encodeURIComponent(doi)}`);
+      if (signal?.aborted) throw new Error("ui-error-citation-cancelled");
       const message = isRecord(response) && isRecord(response.message) ? response.message : undefined;
       if (!isRecord(response) || response.status !== "ok" || !message || !Array.isArray(message.reference)) {
         throw new Error("ui-error-no-crossref-references");
@@ -164,5 +205,8 @@ export class SPCitationClient {
     this.inFlight.set(doi, pending);
     pending.then(() => this.inFlight.delete(doi), () => this.inFlight.delete(doi));
     return pending;
+  }
+  static isFresh(record: { at: number; references: string[] } | undefined, now = Date.now()): boolean {
+    return !!record && Array.isArray(record.references) && now - record.at < 86400000;
   }
 }

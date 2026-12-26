@@ -20,6 +20,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
     declare genealogyData: GraphData;
     declare cancelGenealogy: () => void;
     declare syncControls: () => void;
+    declare refreshCitationPanels?: () => Promise<void> | undefined;
     declare syncGenealogyAuthors: () => void;
     declare getGenealogyGraph: () => GraphData;
     declare showGenealogyPerson: (id: string, expanded?: boolean) => void;
@@ -69,8 +70,10 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
         }
         const generation = this.refreshGeneration = (this.refreshGeneration || 0) + 1;
         this.syncControls?.();
+        const panels = !selectionChanged && this.refreshCitationPanels?.();
         const graph = await this.getGraph(selectionChanged);
         if (this.active && generation === this.refreshGeneration) this.setData(graph);
+        if (panels) await panels;
       };
       this.positions = new Map();
       this.refreshGeneration = 0;

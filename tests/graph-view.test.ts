@@ -174,3 +174,17 @@ test('registerNotify passes an observer priority on to Zotero', async () => {
   ctx.registerNotify(['item'], () => {}, 40);
   assert.deepEqual(registered.map(args => args.slice(1)), [[['item']], [['item'], 'stylepersonal', 40]]);
 });
+
+test('graph refresh updates open citation panels while selection-only refilters do not requery them', async () => {
+  const papers = [new Paper(1, '2020', ['x']), new Paper(2, '2021', ['x'])];
+  const f = await liveGraph(papers);
+  let refreshes = 0;
+  f.view.refreshCitationPanels = async () => { await f.flush(); refreshes++; };
+  await f.addon.api.refreshGraphView!();
+  assert.equal(refreshes, 1);
+  await f.select(papers[1]);
+  assert.equal(refreshes, 1);
+  await f.addon.api.refreshGraphView!();
+  assert.equal(refreshes, 2);
+  f.view.destroy();
+});

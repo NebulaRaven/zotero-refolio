@@ -378,14 +378,17 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
   await check('Manual citation controls save direction and native relations without DOIs', async () => {
     const source = new Zotero.Item('journalArticle'), cited = new Zotero.Item('journalArticle');
     for (const [item, title] of [[source, 'Manual citation source'], [cited, 'Manual citation target']] as const) {
-      item.libraryID = libraryID; item.setField('title', title); await item.saveTx();
+      item.libraryID = libraryID; item.setField('title', title + ' ' + doiSuffix); await item.saveTx();
     }
     const container = mainDocument.querySelector('#graph')!;
     button(container, 'ui-add-citation').click();
     const panel = await waitFor(() => container.querySelector<HTMLElement>('.sp-manual-citation:not([hidden])'), 'Manual citation panel did not open');
     const citingSelect = control(panel, api.getString('ui-citing-paper'), 'menulist');
     const citedSelect = control(panel, api.getString('ui-cited-paper'), 'menulist');
-    citingSelect.value = String(cited.id); citedSelect.value = String(source.id);
+    const [from, to] = panel.querySelectorAll('input[type="search"]');
+    from.value = 'Manual citation target ' + doiSuffix; to.value = 'Manual citation source ' + doiSuffix;
+    for (const field of [from, to]) field.dispatchEvent(new win.Event('input', { bubbles: true }));
+    await waitFor(() => citingSelect.value === String(cited.id) && citedSelect.value === String(source.id), 'Search did not resolve both papers');
     button(panel, 'ui-swap-direction').click();
     assert(citingSelect.value === String(source.id) && citedSelect.value === String(cited.id), 'Swap did not reverse the selected papers');
     await capture('manual-citation');
@@ -397,6 +400,33 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
       'Manual citation direction is incorrect');
     const disk = JSON.parse(await IOUtils.readUTF8(PathUtils.join(options.dataDir, 'stylepersonal-citations.json')));
     assert(disk[`manual:${libraryID}`][source.key].includes(cited.key), 'Manual citation did not persist to disk');
+    await win.ZoteroPane.selectItems([source.id, cited.id]);
+    await addon.api.refreshGraphView!();
+    button(container, 'ui-analysis').click();
+    const analysis = await waitFor(() => container.querySelector('.sp-analysis strong')?.parentElement, 'Citation analysis did not load');
+    const path = analysis.querySelector('strong').nextElementSibling;
+    if (!path.textContent.includes('→')) button(analysis, 'ui-swap-direction').click();
+    await waitFor(() => analysis.querySelector('strong')?.nextElementSibling?.textContent.includes('→'), 'Missing directed citation path');
+    await capture('analysis');
+    await api.spEditCitation(source.id, cited.id, 'remove');
+    assert(!analysis.hidden && analysis.querySelector('strong')?.nextElementSibling?.textContent === api.getString('ui-analysis-disconnected'),
+      'Open analysis still shows a removed edge');
+    await api.spEditCitation(source.id, cited.id, 'add');
+    assert(analysis.querySelector('strong')?.nextElementSibling?.textContent.includes('→'), 'Analysis lost the comparison direction');
+    button(container, 'ui-citations-manage').click();
+    const manager = await waitFor(() => container.querySelector('.sp-citation-manager:not([hidden])'), 'Citation manager did not open');
+    assert(analysis.hidden, 'Analysis obscures the citation editor');
+    const search = manager.querySelector('input[type=search]');
+    search.value = doiSuffix; search.dispatchEvent(new win.Event('input', { bubbles: true }));
+    await waitFor(() => manager.textContent.includes('Manual citation source'), 'Manager did not load the matching paper');
+    button(manager, 'ui-citations-reverse-manual').click();
+    await waitFor(() => manager.textContent.indexOf('Manual citation target') >= 0
+      && manager.textContent.indexOf('Manual citation target') < manager.textContent.indexOf('Manual citation source'), 'Direction did not change');
+    assert((await api.spGetCitationGraph([source, cited])).citationEdges[0]?.source === cited.id, 'Direction not persisted');
+    await api.spEditCitation(cited.id, source.id, 'reverse');
+    assert(manager.textContent.includes('Manual citation source') && manager.textContent.indexOf('Manual citation source') < manager.textContent.indexOf('Manual citation target')
+      && search.isConnected && search.value === doiSuffix, 'Manager did not refresh the direction in the filtered results');
+    button(manager, 'ui-citations-close').click();
   });
   await check('Adding papers prompts once and saves fetched citation directions', async () => {
     const source = new Zotero.Item('journalArticle'), cited = new Zotero.Item('journalArticle');

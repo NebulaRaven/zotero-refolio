@@ -1,5 +1,5 @@
 import { SPCitationClient,spCitationGraph,spNormalizeDOI } from "../core/graph.ts";
-import type { GraphData } from "../core/models.ts";
+import type { GraphData, GraphEdge } from "../core/models.ts";
 import { getString, getErrorMessage } from "../upstream/utils/locale.ts";
 import { getPref,setPref } from "../upstream/utils/prefs.ts";
 import { LocalStorage } from "../upstream/platform/persistence/storage.ts";
@@ -9,13 +9,30 @@ import { getFirstSelectedLibraryID } from "../upstream/utils/zoteroSelection.ts"
 interface CitationRequest {
   libraryID?: number;
   itemIDs?: number[];
+  scope?: "selected" | "view" | "library" | "resume";
   reason?: "added" | "empty";
   isCurrent?: () => boolean;
+  onAddedDOI?: (id: number, doi: string) => void;
+}
+interface CitationCheckpoint {
+  items: [string, string][];
+  completed: string[];
+  earlier?: CitationCheckpoint;
+}
+type CitationWrite = Parameters<LocalStorage["setAndFlush"]>[0][number];
+export interface CitationSource {
+  source: number;
+  target: number;
+  manual: boolean;
+  crossref: boolean;
+  ignored: boolean;
 }
 let storage: LocalStorage;
 let referencesLoading: Promise<Map<string, string[]>>;
 let client: SPCitationClient;
-let controller: AbortController;
+let running: { library: string; controller: AbortController } | undefined;
+type UpdateListener = (active: boolean, library?: string) => void;
+const updateListeners = new Set<UpdateListener>();
 const queues: Record<"query" | "write", Promise<unknown>> = { query: Promise.resolve(), write: Promise.resolve() };
 export const spCitationUpdatedItems = new Set<number>();
 
@@ -42,15 +59,44 @@ export async function spCitationLibraryItems(libraryID: number) {
   return (await Zotero.Items.getAll(libraryID, true, false)).filter(item => item.isRegularItem() && !item.deleted);
 }
 
+function citationKeys(items: Zotero.Item[], data: LocalStorage, kind: "manual" | "ignored") {
+  const keys = new Map<string, string[]>();
+  for (const item of items) {
+    const targets = data.cache[`${kind}:${item.libraryID}`]?.[item.key];
+    if (Array.isArray(targets)) keys.set(`${item.libraryID}/${item.key}`, targets);
+  }
+  return keys;
+}
+
 export async function spGetCitationGraph(items: Zotero.Item[], references?: Map<string, string[]>) {
   references ??= await spGetCitationReferences();
   const data = await citationStorage();
-  const manual = new Map<string, string[]>();
-  for (const item of items) {
-    const targets = data.cache[`manual:${item.libraryID}`]?.[item.key];
-    if (Array.isArray(targets)) manual.set(`${item.libraryID}/${item.key}`, targets);
+  return spCitationGraph(items, references, citationKeys(items, data, "manual"), citationKeys(items, data, "ignored"));
+}
+
+export async function spGetCitationSources(items: Zotero.Item[]) {
+  const data = await citationStorage();
+  const references = await spGetCitationReferences();
+  const records = new Map<string, CitationSource>();
+  const mark = (source: number, target: number, kind: "manual" | "ignored" | "crossref") => {
+    const key = `${source}/${target}`;
+    const row = records.get(key) ?? { source, target, manual: false, crossref: false, ignored: false };
+    row[kind] = true;
+    records.set(key, row);
+  };
+  for (const edge of spCitationGraph(items, references).citationEdges) mark(Number(edge.source), Number(edge.target), "crossref");
+  // Keep exclusions manageable even if Crossref later stops returning that match.
+  const byKey = new Map(items.map(item => [`${item.libraryID}/${item.key}`, item.id]));
+  for (const kind of ["manual", "ignored"] as const) {
+    for (const [key, targets] of citationKeys(items, data, kind)) {
+      const library = key.split("/")[0];
+      for (const target of targets) {
+        const id = byKey.get(`${library}/${target}`);
+        if (id !== undefined) mark(byKey.get(key)!, id, kind);
+      }
+    }
   }
-  return spCitationGraph(items, references, manual);
+  return [...records.values()];
 }
 
 export function spConfirmCitationUpdate(reason: "added" | "empty", count: number, library: string) {
@@ -74,22 +120,92 @@ function enqueue<T>(operation: () => Promise<T>, kind: "query" | "write" = "writ
 }
 
 export async function spSaveCitationRelations(items: Zotero.Item[], graph: GraphData) {
+  const result = await writeCitationPairs(items, () => graph.citationEdges ?? []);
+  return result!.added;
+}
+
+async function writeCitationPairs(items: Zotero.Item[], prepare: (byID: ReadonlyMap<number, Zotero.Item>) => GraphEdge[] | undefined) {
   const byID = new Map(items.map(item => [item.id, item]));
+  let edges: GraphEdge[] | undefined;
   const changed = new Set<Zotero.Item>();
   const pairs = new Set<string>();
-  await Zotero.DB.executeTransaction(async () => {
-    for (const edge of graph.citationEdges || []) {
-      const source = byID.get(Number(edge.source)), target = byID.get(Number(edge.target));
-      if (!source || !target || source === target || source.libraryID !== target.libraryID) continue;
-      if (!source.isEditable() || !target.isEditable()) continue;
-      let added = false;
-      if (!source.relatedItems.includes(target.key)) { source.addRelatedItem(target); changed.add(source); added = true; }
-      if (!target.relatedItems.includes(source.key)) { target.addRelatedItem(source); changed.add(target); added = true; }
-      if (added) pairs.add([source.id, target.id].sort((a, b) => a - b).join(":"));
+  const added: Array<[Zotero.Item, Zotero.Item]> = [];
+  const link = (source: Zotero.Item, target: Zotero.Item) => {
+    if (source.relatedItems.includes(target.key)) return;
+    source.addRelatedItem(target);
+    changed.add(source);
+    added.push([source, target]);
+    pairs.add([source.id, target.id].sort((a, b) => a - b).join(":"));
+  };
+  try {
+    await Zotero.DB.executeTransaction(async () => {
+      // A busy database can hold the transaction in the queue while the user pauses or edits a DOI.
+      edges = prepare(byID);
+      if (!edges) return;
+      for (const edge of edges) {
+        const source = byID.get(Number(edge.source)), target = byID.get(Number(edge.target));
+        if (!source || !target || source === target || source.libraryID !== target.libraryID) continue;
+        if (source.deleted || target.deleted || !source.isEditable() || !target.isEditable()) continue;
+        link(source, target);
+        link(target, source);
+      }
+      for (const item of changed) await item.save({ skipDateModifiedUpdate: true });
+    });
+  } catch (error) {
+    // Items not yet saved can still carry pending changes after Zotero rolls back the transaction.
+    for (const [source, target] of added) {
+      if (source.relatedItems.includes(target.key)) await source.removeRelatedItem(target);
     }
-    for (const item of changed) await item.save({ skipDateModifiedUpdate: true });
-  });
-  return pairs.size;
+    throw error;
+  }
+  return edges && { edges, added: pairs.size };
+}
+
+export function spObserveCitationUpdate(listener: UpdateListener) {
+  updateListeners.add(listener);
+  listener(Boolean(running), running?.library);
+  return () => { updateListeners.delete(listener); };
+}
+
+export function spCancelCitationUpdate() {
+  running?.controller.abort();
+}
+
+async function requestReferences(url: string) {
+  const signal = running!.controller.signal;
+  let cancel: (() => void) | undefined;
+  try {
+    const response = await Zotero.HTTP.request("GET", url, {
+      responseType: "json", timeout: 20000, errorDelayMax: 0,
+      cancellerReceiver(fn: () => void) {
+        cancel = fn;
+        if (signal.aborted) fn();
+        else signal.addEventListener("abort", fn, { once: true });
+      }
+    });
+    return response.response;
+  } finally {
+    if (cancel) signal.removeEventListener("abort", cancel);
+  }
+}
+
+const scopeLabels = {
+  selected: "ui-selected-items", view: "ui-current-view", library: "ui-citations-whole-library", resume: "ui-citations-resume"
+};
+function confirmScope(scope: keyof typeof scopeLabels, library: string, total: number, pending: number, replace: boolean) {
+  const message = getString("ui-citations-scope-confirm", { args: { scope: getString(scopeLabels[scope]), library, total, pending } });
+  return Services.prompt.confirm(Zotero.getMainWindow() as unknown as mozIDOMWindowProxy, "Refolio",
+    replace ? message + "\n" + getString("ui-citations-replace-job") : message);
+}
+
+// A new lookup supersedes the same item in a suspended scope. If another copy shares
+// a DOI being retried, its old completion marker cannot vouch for an expired list.
+function waitingScopes(scope: CitationCheckpoint | undefined, requested: Map<string, string>, pending: Set<string>): CitationCheckpoint | undefined {
+  if (!scope) return;
+  const earlier = waitingScopes(scope.earlier, requested, pending);
+  const items = scope.items.filter(([key]) => !requested.has(key));
+  if (!items.length) return earlier;
+  return { items, completed: scope.completed.filter(doi => !pending.has(doi)), earlier };
 }
 
 export function spFetchCitationRelations(options: CitationRequest = {}) {
@@ -99,66 +215,179 @@ export function spFetchCitationRelations(options: CitationRequest = {}) {
     if (options.reason && getPref(options.reason === "added" ? "citations.onAdd" : "citations.onEmpty") === "skip") return false;
     const library = Zotero.Libraries.get(libraryID);
     if (!library || !library.editable) throw new Error("ui-error-citations-read-only");
+    const data = await citationStorage();
+    if (data.loadError) throw data.loadError;
+    const jobKey = String(libraryID);
+    let previous: CitationCheckpoint | undefined = data.cache.updates?.[jobKey];
+    const resume = options.scope === "resume";
+    if (resume && !previous) throw new Error("ui-error-citations-no-resume");
     const all = await spCitationLibraryItems(libraryID);
-    const selected = options.itemIDs ? new Set(options.itemIDs) : undefined;
-    const items = all.filter(item => !selected || selected.has(item.id) && !spCitationUpdatedItems.has(item.id));
-    const dois = [...new Set(items.map(item => spNormalizeDOI(item.getField("DOI"))).filter(Boolean))];
+    if (!addon.data.alive || options.isCurrent?.() === false) return false;
+    const restricted = options.itemIDs !== undefined || options.scope === "selected" || options.scope === "view";
+    const selected = restricted ? new Set(options.itemIDs) : undefined;
+    // Snapshot both identities: item IDs can change on restart, and an edited DOI requires fresh consent.
+    const eligible = new Map<string, string>();
+    for (const item of all) {
+      if (selected && !selected.has(item.id)) continue;
+      if (options.reason === "added" && spCitationUpdatedItems.has(item.id)) continue;
+      const doi = spNormalizeDOI(item.getField("DOI"));
+      if (options.reason === "added") options.onAddedDOI?.(item.id, doi);
+      if (doi) eligible.set(item.key, doi);
+    }
+    let requested = eligible;
+    if (previous && (resume || options.reason === "empty")) {
+      // Only a still-resumable scope should suppress an empty graph's normal update policy.
+      while (previous) {
+        const remaining = previous.items.filter(([key, doi]) => eligible.get(key) === doi);
+        if (remaining.length) {
+          if (!resume) return false;
+          requested = new Map(remaining);
+          break;
+        }
+        previous = previous.earlier;
+      }
+      if (!previous) {
+        await enqueue(() => data.setAndFlush([{ item: { key: "updates" }, key: jobKey, value: undefined }]));
+        if (resume) requested = new Map();
+      }
+    }
+    const dois = [...new Set(requested.values())];
     if (!dois.length) {
       if (!options.reason) window.alert(getString("ui-citations-no-doi"));
       return false;
     }
     if (options.reason === "empty" && (await spGetCitationGraph(all)).citationEdges.length) return false;
     if (!addon.data.alive || options.isCurrent?.() === false) return false;
+    const saved = new Set(resume ? previous!.completed : []);
+    const completed = new Set(dois.filter(doi => {
+      const record = data.cache.references?.[doi];
+      return SPCitationClient.isFresh(record) || saved.has(doi) && Array.isArray(record?.references);
+    }));
+    const pending = new Set(dois.filter(doi => !completed.has(doi)));
+    if (options.reason === "empty" && !pending.size) return false;
     if (options.reason && !spConfirmCitationUpdate(options.reason, dois.length, library.name)) return false;
-    controller ??= new AbortController();
-    const data = await citationStorage();
-    const references = new Map(await spGetCitationReferences());
-    client ??= new SPCitationClient(async url => {
-      const response = await Zotero.HTTP.request("GET", url, { responseType: "json", timeout: 20000 });
-      return response.response;
-    }, milliseconds => Zotero.Promise.delay(milliseconds));
+    if (options.scope && !confirmScope(options.scope, library.name, dois.length, pending.size, !!previous && !resume)) return false;
+    const references = await spGetCitationReferences();
+    if (!addon.data.alive || options.isCurrent?.() === false) return false;
+    client ??= new SPCitationClient(requestReferences, milliseconds => Zotero.Promise.delay(milliseconds));
     const failures: Array<{ doi: string; message: string }> = [];
-    const fetched = new Map<string, { at: number; references: string[] }>();
+    const batch = new Map<string, { at: number; references: string[] }>();
+    const waiting = resume ? previous?.earlier : options.reason ? previous : undefined;
+    const earlier = waitingScopes(waiting, requested, pending);
     const progress = new ztoolkit.ProgressWindow(getString("ui-fetch-citations"), { closeTime: -1 });
-    progress.createLine({ text: "Crossref", type: "default", progress: 0 }).show();
-    try {
-      for (let i = 0; i < dois.length; i++) {
-        if (controller.signal.aborted || !addon.data.alive) return false;
-        const doi = dois[i], cached = data.cache.references?.[doi];
-        if (cached && !client.cache.has(doi)) client.cache.set(doi, cached);
-        try {
-          const refs = await client.get(doi, controller.signal);
-          references.set(doi, refs);
-          fetched.set(doi, client.cache.get(doi)!);
-        } catch (error) { failures.push({ doi, message: getErrorMessage(error) }); }
-        progress.changeLine({ text: `${i + 1}/${dois.length}`, progress: (i + 1) / dois.length * 100 });
+    running = { library: library.name, controller: new AbortController() };
+    const { signal } = running.controller;
+    let checkpointSaved = false;
+    const persist = (finished: boolean) => enqueue(async () => {
+      const writes: CitationWrite[] = [...batch].map(([key, value]) => ({ item: { key: "references" }, key, value }));
+      // Pausing defers all native writes. Once those writes succeed, only failed DOIs need a retry.
+      const items = finished ? [...requested].filter(([, doi]) => !completed.has(doi)) : [...requested];
+      let checkpoint = earlier;
+      if (items.length) {
+        const current = { items, completed: finished ? [] : [...completed] };
+        if (finished && resume && earlier) checkpoint = { ...earlier, earlier: current };
+        else if (earlier?.earlier) {
+          // Coalesce repeated additions, keeping the other suspended scope available.
+          checkpoint = {
+            items: [...earlier.items, ...current.items],
+            completed: [...new Set([...earlier.completed, ...current.completed])],
+            earlier: earlier.earlier
+          };
+        } else checkpoint = { ...current, earlier };
       }
+      writes.push({ item: { key: "updates" }, key: jobKey, value: checkpoint });
+      await data.setAndFlush(writes);
+      checkpointSaved = true;
+      for (const [doi, record] of batch) references.set(doi, record.references);
+      batch.clear();
+    });
+    const pause = async () => {
+      if (batch.size || (!checkpointSaved && (addon.data.alive || completed.size))) await persist(false);
+      if (addon.data.alive) {
+        await addon.api.refreshGraphView?.();
+        new ztoolkit.ProgressWindow(getString("ui-mode-citations"), { closeTime: 8000 })
+          .createLine({ text: getString("ui-citations-paused", { args: { count: completed.size } }) }).show();
+      }
+      return false;
+    };
+    try {
+      for (const listener of updateListeners) listener(true, library.name);
+      progress.createLine({ text: `Crossref · ${library.name}`, type: "default", progress: 0 }).show();
+      if (options.scope && !resume && pending.size) await persist(false);
+      for (const doi of pending) {
+        if (signal.aborted || !addon.data.alive) break;
+        try {
+          await client.get(doi, signal);
+          batch.set(doi, client.cache.get(doi)!);
+          completed.add(doi);
+        } catch (error) {
+          if (signal.aborted || !addon.data.alive) break;
+          failures.push({ doi, message: getErrorMessage(error) });
+        }
+        const done = completed.size + failures.length;
+        progress.changeLine({ text: `Crossref · ${library.name} · ${done}/${dois.length}`, progress: done / dois.length * 100 });
+        if (batch.size >= 25) await persist(false);
+      }
+      if (signal.aborted || !addon.data.alive) return await pause();
+      if (batch.size) await persist(false);
       const result = await enqueue(async () => {
         const current = await spCitationLibraryItems(libraryID);
-        const graph = await spGetCitationGraph(current, references);
-        if (controller.signal.aborted || !addon.data.alive) return;
-        const added = await spSaveCitationRelations(current, graph);
-        for (const [doi, record] of fetched) await data.set({ key: "references" }, doi, record);
-        await data.flush();
-        addon.api.citationReferences = references;
-        for (const item of items) if (fetched.has(spNormalizeDOI(item.getField("DOI")))) spCitationUpdatedItems.add(item.id);
-        return { graph, added };
+        // Offline views retain older lists. Only a fresh list or one completed within
+        // this resumable update may create a native pair, even when matching an incoming edge.
+        const writable = new Map<string, string[]>(), now = Date.now();
+        for (const [doi, refs] of references) {
+          if (completed.has(doi) || (!pending.has(doi) && SPCitationClient.isFresh(data.cache.references?.[doi], now))) {
+            writable.set(doi, refs);
+          }
+        }
+        const observed = new Map(current.map(item => [item.id, spNormalizeDOI(item.getField("DOI"))]));
+        const graph = await spGetCitationGraph(current, writable);
+        if (signal.aborted || !addon.data.alive) return;
+        const inScope = current.filter(item => requested.get(item.key) === observed.get(item.id));
+        const ids = new Set(inScope.map(item => item.id));
+        // Match in both directions against the whole library, but never restore an unrelated old pair.
+        const edges = graph.citationEdges.filter(edge => ids.has(Number(edge.source)) || ids.has(Number(edge.target)));
+        const unchanged = (item: Zotero.Item) => !item.deleted && observed.get(item.id) === spNormalizeDOI(item.getField("DOI"));
+        const saved = edges.length ? await writeCitationPairs(current, byID => {
+          if (signal.aborted || !addon.data.alive) return;
+          // Recheck only the endpoints we may write, once each while holding the transaction.
+          const checked = new Map<number, boolean>();
+          const valid = (id: number) => {
+            if (!checked.has(id)) checked.set(id, unchanged(byID.get(id)!));
+            return checked.get(id);
+          };
+          return edges.filter(edge => valid(Number(edge.source)) && valid(Number(edge.target)));
+        }) : { edges, added: 0 };
+        if (!saved) return;
+        for (const item of inScope) if (unchanged(item) && completed.has(requested.get(item.key)!)) spCitationUpdatedItems.add(item.id);
+        return saved;
       });
-      if (!result) return false;
-      const { graph, added } = result;
-      addon.api.citationReport = { requested: dois.length, available: fetched.size, failures, edges: graph.citationEdges };
+      if (!result) return await pause();
+      if (data.cache.updates?.[jobKey] || failures.length) await persist(true);
+      const { edges, added } = result;
+      addon.api.citationReport = { requested: dois.length, available: completed.size, failures, edges };
       if (!addon.data.alive) return false;
       await addon.api.refreshGraphView?.();
       new ztoolkit.ProgressWindow(getString("ui-mode-citations"), { closeTime: 8000 }).createLine({
-        text: getString("ui-citations-summary", { args: { available: fetched.size, total: dois.length, links: graph.citationEdges.length, added, failed: failures.length } }),
+        text: getString("ui-citations-summary", { args: { available: completed.size, total: dois.length, links: edges.length, added, failed: failures.length } }),
         type: failures.length ? "default" : "success"
       }).show();
       return true;
-    } finally { progress.close(); }
+    } finally {
+      running = undefined;
+      for (const listener of updateListeners) listener(false);
+      progress.close();
+    }
   }, "query");
 }
 
 export function spAddManualCitation(sourceID: number, targetID: number) {
+  return spEditCitation(sourceID, targetID, "add");
+}
+
+export type CitationOperation = "add" | "remove" | "reverse" | "ignore" | "restore";
+
+export function spEditCitation(sourceID: number, targetID: number, action: CitationOperation) {
   return enqueue(async () => {
     if (!addon.data.alive) return false;
     const source = await Zotero.Items.getAsync(sourceID), target = await Zotero.Items.getAsync(targetID);
@@ -167,18 +396,42 @@ export function spAddManualCitation(sourceID: number, targetID: number) {
     if (!source.isEditable() || !target.isEditable()) throw new Error("ui-error-citations-read-only");
     const data = await citationStorage();
     if (!addon.data.alive) return false;
-    await spSaveCitationRelations([source, target], { nodes: {}, citationEdges: [{ source: source.id, target: target.id }] });
-    const key = `manual:${source.libraryID}`;
-    const targets = [...new Set<string>([...(data.cache[key]?.[source.key] || []), target.key])];
-    await data.set({ key }, source.key, targets);
-    await data.flush();
+    if (data.loadError) throw data.loadError;
+    const writes: CitationWrite[] = [];
+    const update = (kind: "manual" | "ignored", from: Zotero.Item, to: Zotero.Item, include: boolean) => {
+      const key = `${kind}:${from.libraryID}`;
+      const targets = new Set<string>(data.cache[key]?.[from.key] || []);
+      if (targets.has(to.key) === include) return;
+      if (include) targets.add(to.key);
+      else targets.delete(to.key);
+      writes.push({ item: { key }, key: from.key, value: [...targets] });
+    };
+    // Zotero's native pair is undirected and may predate Refolio. Never remove it when editing a direction.
+    if (action === "reverse") {
+      if (!data.cache[`manual:${source.libraryID}`]?.[source.key]?.includes(target.key)) throw new Error("ui-error-citations-manual-missing");
+      update("manual", target, source, true);
+    }
+    if (action === "ignore" || action === "restore") update("ignored", source, target, action === "ignore");
+    else update("manual", source, target, action === "add");
+    const original = writes.map(({ item, key }) => ({ item, key, value: data.cache[item.key]?.[key] }));
+    await data.setAndFlush(writes);
+    if (action === "add" || action === "reverse") {
+      try {
+        if (source.deleted || target.deleted) throw new Error("ui-error-citation-select-two");
+        if (!source.isEditable() || !target.isEditable()) throw new Error("ui-error-citations-read-only");
+        await spSaveCitationRelations([source, target], { nodes: {}, citationEdges: [{ source: source.id, target: target.id }] });
+      } catch (error) {
+        await data.setAndFlush(original);
+        throw error;
+      }
+    }
     if (addon.data.alive) await addon.api.refreshGraphView?.();
     return addon.data.alive;
   });
 }
 
 export async function spShutdownCitations() {
-  controller?.abort();
+  spCancelCitationUpdate();
   await queues.query;
   await queues.write;
   await storage?.dispose();

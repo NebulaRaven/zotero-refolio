@@ -61,16 +61,23 @@
   #stylepersonal-settings .sp-field { grid-template-columns: minmax(0, 1fr); }
 }
 
-.stylepersonal-ui.sp-graph { position: relative; display: flex; flex-direction: column; box-sizing: border-box; overflow: hidden; background: var(--material-background, Canvas); }
+.stylepersonal-ui.sp-graph { position: relative; display: flex; flex-direction: column; box-sizing: border-box; overflow: auto; background: var(--material-background, Canvas); }
+.sp-graph:has(> :is(.sp-manual-citation, .sp-citation-manager, .sp-analysis):not([hidden])) .sp-graph-filters { display: none; }
+.sp-graph .sp-citation-manager { overflow-wrap: anywhere; }
+.sp-graph .sp-citation-manager .sp-actions { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; }
 .sp-graph :is(.sp-graph-toolbar, .sp-graph-actions, .sp-graph-filters) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; }
 .sp-graph .sp-graph-toolbar { background: var(--material-toolbar, Canvas); border-block-end: 1px solid var(--color-border, ThreeDShadow); }
 .sp-graph :is(.sp-graph-modes, .sp-graph-actions) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .sp-graph .sp-graph-modes .option { appearance: none; border: 0; border-block-end: 2px solid transparent; border-radius: 0; background: transparent; color: inherit; padding: 4px 8px; }
 .sp-graph .option[aria-selected=true] { border-block-end-color: var(--accent-blue, Highlight); color: var(--accent-blue, LinkText); }
-.sp-graph .sp-manual-citation { padding: 8px; border-block-end: 1px solid var(--color-border, ThreeDShadow); }
+.sp-graph :is(.sp-manual-citation, .sp-citation-manager, .sp-analysis) { padding: 8px; min-height: 160px; max-height: 260px; overflow: auto; border-block-end: 1px solid var(--color-border, ThreeDShadow); }
+.sp-graph .sp-analysis { overflow-wrap: anywhere; user-select: text; }
+.sp-graph .sp-analysis button { max-width: 100%; white-space: normal; text-align: start; }
+.sp-graph .sp-analysis ol { margin-block: 4px; padding-inline-start: 2em; }
+.sp-graph .sp-analysis p { margin-block: 4px; color: var(--fill-secondary, CanvasText); }
 .sp-graph .sp-citation-fields { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
 .sp-graph .sp-citation-fields label { flex: 1; min-width: 180px; flex-direction: column; align-items: stretch; }
-.sp-graph .sp-citation-fields .sp-select { width: 100%; }
+.sp-graph .sp-citation-fields :is(.sp-select, input[type=search]) { width: 100%; box-sizing: border-box; }
 .sp-graph input[type=number] { width: 6em; }
 .sp-graph label { display: inline-flex; align-items: center; gap: 4px; }
 .sp-graph .sp-graph-status { padding: 4px 8px; margin: 0; }
@@ -85,4 +92,4 @@
 .sp-graph .sp-genealogy-note { white-space: pre-wrap; overflow-wrap: anywhere; }
 .sp-graph .sp-genealogy-candidate { display: flex; gap: 10px; align-items: center; margin-block: 6px; }
 .sp-graph .sp-graph-resizer { height: 4px; flex: none; width: 100%; cursor: ns-resize; touch-action: none; background: var(--color-border, ThreeDShadow); }
-.sp-graph iframe { border: 0; width: 100%; flex: 1; min-height: 0; height: 0; overflow: hidden; background: transparent; }
+.sp-graph iframe { border: 0; width: 100%; flex: 1; min-height: 90px; height: 0; overflow: hidden; background: transparent; }
