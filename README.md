@@ -1,6 +1,6 @@
 # Refolio
 
-[![Zotero 10](https://img.shields.io/badge/Zotero-10-CC2936?style=flat-square)](https://www.zotero.org/)
+[![Zotero 10–11](https://img.shields.io/badge/Zotero-10–11-CC2936?style=flat-square)](https://www.zotero.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat-square)](docs/development.md)
 [![AGPL-3.0-or-later](https://img.shields.io/badge/License-AGPL--3.0--or--later-blue?style=flat-square)](LICENSE)
 
@@ -8,7 +8,7 @@ English · [简体中文](README.zh-CN.md)
 
 **Journal metrics, literature graphs, and reading tools for Zotero.**
 
-Refolio is a fully open-source fork of [Ethereal Style](https://github.com/MuiseDestiny/zotero-style) for Zotero 10, with the plugin codebase fully migrated to TypeScript.
+Refolio is a fully open-source fork of [Ethereal Style](https://github.com/MuiseDestiny/zotero-style) for Zotero 10 and 11, with the plugin codebase fully migrated to TypeScript.
 
 [Features](#features) · [Improvements over Style](#improvements-over-style) · [Getting started](#getting-started)
 
@@ -28,7 +28,7 @@ Refolio is a fully open-source fork of [Ethereal Style](https://github.com/Muise
 - **Control over journal labels.** Add, override, or hide individual ratings. Conflicting query results show their sources and the value being used.
 - **More ways to explore connections.** Save directed citations and Zotero related items together, with manual linking and optional updates when adding papers. Explore genealogy, filter connections, and use a resizable canvas in light or dark themes.
 - **One place for settings.** Each feature keeps its switch, a one-line description, and its options together, and Zotero's settings search finds any of them. Reading-time tracking is optional and off by default.
-- **A smoother Zotero 10 experience.** Native colors and controls, fewer repeated refreshes, and improved tag editing, dragging, and view switching.
+- **Zotero 11 library tabs.** Graphs, tag panels, and column controls follow each library tab. Windows share journal data and citation updates.
 
 ## Getting started
 
@@ -42,6 +42,14 @@ Download the `.xpi` from the [latest release](https://github.com/NebulaRaven/zot
 Restart Zotero after changing feature switches. Journal and graph settings apply immediately.
 
 To adjust a journal, right-click a paper and choose **Refolio → Edit journal labels…**, or open **Journal settings** in Refolio's settings panel. Use **Manual**, **Automatic**, or **Hide** for each field. The **Query journal name** field lets you choose the name used for online lookup.
+
+**Journal rating history** in Journal settings stores the source, query date, and metrics for each journal. If a source omits the metric year, you can fill it in or add earlier ratings. These edits leave the current labels unchanged.
+
+### Explore citations
+
+- Choose selected papers, the current view, or the entire library under **Update scope**. Check the DOI count before querying Crossref. To continue a paused query, choose **Resume last update**.
+- In **Manage citations**, search by title, author, or DOI. You can reverse or remove a manual citation and ignore or restore a Crossref match. These edits preserve Zotero’s related items because those links carry no direction.
+- Select one paper and click **Analyze citations** to find papers with the most shared references. Select two papers to see common references and the shortest directed path between them. Swap direction to check the reverse path. Analysis uses saved data and reports missing reference lists. A missing path can reflect incomplete coverage.
 
 ## Development
 

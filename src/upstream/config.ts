@@ -1,5 +1,5 @@
   // Display name is independent of the stable installation and preference IDs.
-  export var version = "1.3.0";
+  export var version = "1.4.0";
   export var config = {
     addonName: "Refolio",
     addonID: "style-personal@nebularaven.local",

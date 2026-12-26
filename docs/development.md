@@ -21,10 +21,18 @@ pnpm run check
 
 These commands check types, run tests, and validate the bundled source without installing a plugin.
 
-On Windows, `scripts/test-in-zotero.cmd` starts native tests in a separate Zotero profile and empty library. Results are saved in the test directory recorded by `native-test-location.json`. To update an open test instance, run:
+On Windows, `scripts/test-in-zotero.cmd` starts native tests in a separate Zotero profile and empty library. New test profiles disable automatic Word and LibreOffice plugin installation before Zotero starts. The launcher also assigns a private temporary directory to each process. Results are saved in the test directory recorded by `native-test-location.json`. To update an open test instance, run:
 
 ```sh
 node scripts/native-smoke.mts --update
+```
+
+To test Zotero 10 and 11 side by side, pass a different empty directory to each run. Each directory keeps its own profile, library, runner location, screenshots, and native-report.json. Use the same directory for subsequent updates. Replace the executable paths with the installed locations.
+
+```sh
+node scripts/native-smoke.mts --test-dir work/native10 --zotero "C:/Zotero10/zotero.exe"
+node scripts/native-smoke.mts --test-dir work/native11 --zotero "C:/Zotero11/zotero.exe"
+node scripts/native-smoke.mts --test-dir work/native11 --update
 ```
 
 ## Translations
