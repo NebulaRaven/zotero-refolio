@@ -28,6 +28,8 @@ Refolio is an open-source fork of [Ethereal Style](https://github.com/MuiseDesti
 
 Refolio supports Zotero 10 and 11. If you have Ethereal Style installed, disable it first.
 
+The interface follows Zotero's language and is available in English, Simplified Chinese, Traditional Chinese, Italian, and Russian. Other languages fall back to English.
+
 1. Download the `.xpi` file from the [latest release](https://github.com/NebulaRaven/zotero-refolio/releases/latest).
 2. In Zotero, open **Tools → Plugins**, click the gear icon, choose **Install Plugin From File…**, and select the downloaded file.
 

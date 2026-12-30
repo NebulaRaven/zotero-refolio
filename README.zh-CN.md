@@ -28,6 +28,8 @@ Refolio 是 Zotero 插件 [Ethereal Style](https://github.com/MuiseDestiny/zoter
 
 支持 Zotero 10 和 11。如果已安装 Ethereal Style，请先停用。
 
+界面语言跟随 Zotero，支持简体中文、繁体中文、英语、意大利语和俄语，其他语言显示英文。
+
 1. 从[最新版本](https://github.com/NebulaRaven/zotero-refolio/releases/latest)下载 `.xpi` 文件。
 2. 在 Zotero 中打开 **工具 → 插件**，点击齿轮，选择 **从文件安装插件…**，打开下载的文件。
 
