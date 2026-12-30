@@ -16,7 +16,8 @@ pref("extensions.zotero.stylepersonal.function.styleEditor.enable", false);
 pref("extensions.zotero.stylepersonal.styleEditor.value", ".view-popup .tool-toggle {display: none;}");
 pref("extensions.zotero.stylepersonal.function.updateItemDateModified.enable", true);
 pref("extensions.zotero.stylepersonal.function.addTags.enable", true);
-pref("extensions.zotero.stylepersonal.addTags.shortcut", "Ctrl + T");
+// Ctrl + T opens a library tab in Zotero 11.
+pref("extensions.zotero.stylepersonal.addTags.shortcut", "Ctrl + Alt + G");
 pref("extensions.zotero.stylepersonal.titleTranslate.shortcut", "Ctrl + Alt + T");
 pref("extensions.zotero.stylepersonal.function.relatedItems.enable", true);
 pref("extensions.zotero.stylepersonal.relatedItems.link.shortcut", "Alt + L");

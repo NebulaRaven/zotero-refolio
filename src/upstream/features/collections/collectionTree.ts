@@ -9,7 +9,7 @@ import { createCollectionItemCountClassNames,reconcileCollectionItemCount,remove
 import { config } from "../../config.ts";
 import { invalidateCollectionsViewRow,refreshCollectionsViewRenderer,requireCollectionsView,waitForCollectionsViewReady } from "../../utils/zoteroPane.ts";
 import { installIdempotentRenderItemPatch } from "./collectionItemCountPatch.ts";
-import { createCountInvalidator,getCollectionRowItemCount } from "./collectionItemCountData.ts";
+import { createCountInvalidator,getCollectionItemCount,getCollectionRowItemCount } from "./collectionItemCountData.ts";
 import { registerNotify } from "../../platform/zotero/notifier.ts";
 import { replaceOwnedProperty } from "../../utils/ownedResource.ts";
 import { getFirstSelectedCollectionOrSearch } from "../../utils/zoteroSelection.ts";
@@ -51,8 +51,8 @@ import { spRegisterMenu } from "../../../app/menus.ts";
     const invalidator = createCountInvalidator(() => {
       addon.data.cache = {};
       collectionsView.tree?.invalidate?.();
-    }, 1000);
-    const unregisterNotify = registerNotify(["item", "collection-item", "trash"], () => invalidator.notify());
+    }, 1000, owner);
+    const stopWatching = watchCollectionCounts(() => invalidator.notify());
     const releasePatch = installIdempotentRenderItemPatch({
       host: patchHost,
       patchKey: collectionItemCountPatchKey,
@@ -162,36 +162,29 @@ import { spRegisterMenu } from "../../../app/menus.ts";
       }
     });
     return () => {
-      unregisterNotify();
+      stopWatching();
       invalidator.cancel();
       releasePatch();
     };
   }
+  /** Call back on every change that can alter the name or the item count of a collection or saved search. */
+  function watchCollectionCounts(onChange: (event?: string, type?: string) => void) {
+    const unregisterNotify = registerNotify(["item", "collection-item", "collection", "search", "trash"], onChange);
+    const observer = Zotero.Prefs.registerObserver("recursiveCollections", () => onChange());
+    return () => {
+      unregisterNotify();
+      Zotero.Prefs.unregisterObserver(observer);
+    };
+  }
   // Keys are the saved preference values; labels come from collectionSortLabels.
-  export var sortFunctions = {
+  export var sortFunctions: Record<string, (A, B, count: (collection) => number) => number> = {
     "No Sort": (A, B) => {
       return 0;
     },
     "Collection Name (A-Z)": (A, B) => Zotero.localeCompare(A.name, B.name),
     "Collection Name (Z-A)": (A, B) => Zotero.localeCompare(B.name, A.name),
-    "Item Count (0-9)": (A, B) => {
-      try {
-        const numA = A.getChildItems(true, false).length;
-        const numB = B.getChildItems(true, false).length;
-        return numA - numB;
-      } catch {
-        return 0;
-      }
-    },
-    "Item Count (9-0)": (A, B) => {
-      try {
-        const numA = A.getChildItems(true, false).length;
-        const numB = B.getChildItems(true, false).length;
-        return numB - numA;
-      } catch {
-        return 0;
-      }
-    }
+    "Item Count (0-9)": (A, B, count) => count(A) - count(B),
+    "Item Count (9-0)": (A, B, count) => count(B) - count(A)
   };
   export var collectionSortLabels = {
     "No Sort": "ui-collection-sort-none",
@@ -213,21 +206,39 @@ import { spRegisterMenu } from "../../../app/menus.ts";
       if (!sortFunc) {
         return children;
       }
+      const counts = new Map<object, number>();
+      const count = collection => {
+        // Feeds hold no collections of items to count.
+        if (!counts.has(collection)) counts.set(collection, "getChildItems" in collection ? getCollectionItemCount(collection) : 0);
+        return counts.get(collection)!;
+      };
       // collectionTree.jsx asks only libraries, collections and the feeds row for their children, and those return arrays.
-      return [...children!].sort(sortFunc);
+      return [...children!].sort((A, B) => sortFunc(A, B, count));
     };
     return replaceOwnedProperty(prototype, "getChildren", patchedGetChildren);
   }
-  export var getSelectedCollection = () => {
-    const collectionsView = requireCollectionsView();
-    const selected = getFirstSelectedCollectionOrSearch(collectionsView);
-    if (!selected) {
-      throw new Error("No collection or saved search is selected.");
+  /** Load the rows again in the current sort order; open collections stay open and the same rows stay selected. */
+  export async function reloadCollectionTree(collectionsView) {
+    const { selection } = collectionsView;
+    const rowID = (index: number): string | undefined => collectionsView.getRow(index)?.id;
+    const selected = Array.from(selection.selected as Set<number>, rowID), focused = rowID(selection.focused);
+    await collectionsView.reload();
+    const rowIndex = (id: string | undefined): number | false => collectionsView.getRowIndexByID(id);
+    selection.selected = new Set(selected.map(rowIndex).filter(index => index !== false));
+    const index = rowIndex(focused);
+    if (index !== false) {
+      selection.focused = selection.pivot = index;
+      collectionsView.ensureRowIsVisible(index);
     }
-    return selected;
-  };
-  export function refreshCollectionTree() {
-    refreshCollectionsViewRenderer(requireCollectionsView());
+    // reload() suppresses these until the caller has restored the selection.
+    selection.selectEventsSuppressed = false;
+  }
+  async function reloadCollectionTrees() {
+    for (const { ZoteroPane: pane } of Zotero.getMainWindows()) {
+      // Zotero 11 has a tree in every library tab; Zotero 10 has one per window.
+      const views = pane?.libraryViews ? pane.libraryViews.filter(view => view.loaded).map(view => view.collectionsView) : [pane?.collectionsView];
+      for (const view of views) if (view) await reloadCollectionTree(view);
+    }
   }
   let sortUsers = 0, restoreSort: (() => void) | undefined;
   export function sortCollectionItem(libraryView?: _ZoteroTypes.LibraryView) {
@@ -255,17 +266,13 @@ import { spRegisterMenu } from "../../../app/menus.ts";
           attributes: {
             label: collectionSortLabel(by),
             type: "checkbox",
-            checked: Zotero.Prefs.get(prefKey) == by
+            checked: (Zotero.Prefs.get(prefKey) || "No Sort") == by || undefined
           },
           listeners: [{
             type: "command",
-            listener: () => {
+            listener: async () => {
               Zotero.Prefs.set(prefKey, by);
-              try {
-                refreshCollectionTree();
-              } catch (error) {
-                ztoolkit.log("Unable to refresh collection tree", error);
-              }
+              await reloadCollectionTrees();
             }
           }]
         };
@@ -285,6 +292,7 @@ import { spRegisterMenu } from "../../../app/menus.ts";
   }
   export var favoritePrefKey = `${config.addonRef}.collectionItem.favoriteKeys`;
   export async function favoriteCollections(libraryView?: _ZoteroTypes.LibraryView) {
+    const owner = libraryView?.ownerDocument.defaultView ?? window;
     const root = libraryView ?? document;
     const suffix = libraryView ? "-" + libraryView.tabID : "";
     const id = "favorite-collections" + suffix;
@@ -292,6 +300,7 @@ import { spRegisterMenu } from "../../../app/menus.ts";
     let active = true;
     let refreshGeneration = 0;
     let splitterCleanup;
+    let rowUpdates: Array<() => Promise<void>> = [];
     const getParentCollectionInfo = (libraryID, key) => {
       const library = Zotero.Libraries.get(libraryID);
       if (!library) throw new Error(`Library not found: ${libraryID}`);
@@ -320,6 +329,7 @@ import { spRegisterMenu } from "../../../app/menus.ts";
       const generation = ++refreshGeneration;
       splitterCleanup?.();
       splitterCleanup = undefined;
+      rowUpdates = [];
       root.querySelector("#" + id)?.remove();
       root.querySelector("#" + splitterID)?.remove();
       let data = JSON.parse(String(Zotero.Prefs.get(favoritePrefKey) || "[]"));
@@ -415,6 +425,8 @@ import { spRegisterMenu } from "../../../app/menus.ts";
         splitter.removeEventListener("mousemove", onSplitterMouseMove);
       };
       const rowsNode = container.querySelector("#rows");
+      const countItems = async (collection: Zotero.Collection | Zotero.Search) =>
+        String(collection instanceof Zotero.Search ? (await collection.search()).length : getCollectionItemCount(collection));
       for (const colData of data) {
         if (!isCurrent()) {
           return;
@@ -424,11 +436,10 @@ import { spRegisterMenu } from "../../../app/menus.ts";
         try {
           if (colData.type == "search") {
             collection = await Zotero.Searches.getByLibraryAndKeyAsync(colData.libraryID, colData.key);
-            count = String((await collection.search()).length);
           } else {
             collection = await Zotero.Collections.getByLibraryAndKeyAsync(colData.libraryID, colData.key);
-            count = String(collection.getChildItems(true, false).length);
           }
+          count = await countItems(collection);
         } catch (e) {
           ztoolkit.log(e);
           continue;
@@ -439,7 +450,7 @@ import { spRegisterMenu } from "../../../app/menus.ts";
         if (!collection) {
           continue;
         }
-        ztoolkit.UI.appendElement({
+        const row = ztoolkit.UI.appendElement({
           tag: "div",
           classList: ["item"],
           attributes: {
@@ -474,6 +485,7 @@ import { spRegisterMenu } from "../../../app/menus.ts";
                 }
               }, {
                 tag: "span",
+                classList: ["name"],
                 styles: {
                   marginLeft: "5px"
                 },
@@ -483,6 +495,7 @@ import { spRegisterMenu } from "../../../app/menus.ts";
               }]
             }, {
               tag: "span",
+              classList: ["count"],
               properties: {
                 innerText: count
               }
@@ -557,30 +570,55 @@ import { spRegisterMenu } from "../../../app/menus.ts";
             }]
           }]
         }, rowsNode);
+        rowUpdates.push(async () => {
+          const items = await countItems(collection);
+          if (!isCurrent()) return;
+          row.title = getParentCollectionInfo(colData.libraryID, colData.key);
+          row.querySelector(".name").innerText = collection.name;
+          row.querySelector(".count").innerText = items;
+        });
       }
     };
+    const logFailure = error => {
+      ztoolkit.log("Unable to refresh favorite collections", error);
+    };
     const scheduleRefresh = () => {
-      refresh().catch(error => {
-        ztoolkit.log("Unable to refresh favorite collections", error);
-      });
+      refresh().catch(logFailure);
     };
     await refresh();
     const observer = Zotero.Prefs.registerObserver(favoritePrefKey, scheduleRefresh);
-    const isInFavorite = () => {
+    let deleted = false;
+    const invalidator = createCountInvalidator(() => {
+      if (deleted) {
+        // A favourite that no longer exists loses its row.
+        deleted = false;
+        scheduleRefresh();
+        return;
+      }
+      for (const update of rowUpdates) update().catch(logFailure);
+    }, 1000, owner);
+    const stopWatching = watchCollectionCounts((event, type) => {
+      if (event === "delete" && (type === "collection" || type === "search")) deleted = true;
+      invalidator.notify();
+    });
+    /** The collection or saved search the menu was opened on; Zotero 11 does not select it on a right-click. */
+    const getMenuTarget = ({ collectionTreeRows }: { collectionTreeRows?: Zotero.CollectionTreeRow[] }) => {
+      const target = collectionTreeRows ? collectionTreeRows[0]?.ref : getFirstSelectedCollectionOrSearch(requireCollectionsView());
+      return ["search", "collection"].includes(target?.objectType) ? target : undefined;
+    };
+    const isInFavorite = context => {
       const data = JSON.parse(String(Zotero.Prefs.get(favoritePrefKey) || "[]"));
-      const col = getFirstSelectedCollectionOrSearch(requireCollectionsView());
-      if (!col || !["search", "collection"].includes(col.objectType)) {
+      const col = getMenuTarget(context);
+      if (!col) {
         return -1;
       }
-      if (["search", "collection"].includes(col.objectType) && Boolean(data.find(i => col.key == i.key && col.libraryID == i.libraryID))) {
-        return 1;
-      } else {
-        return 0;
-      }
+      return data.some(i => col.key == i.key && col.libraryID == i.libraryID) ? 1 : 0;
     };
-    const updateFavorites = (change: (data: any[], col: any) => any[]) => {
+    const updateFavorites = (context, change: (data: any[], col: any) => any[]) => {
+      const col = getMenuTarget(context);
+      if (!col) throw new Error("No collection or saved search was chosen.");
       const data = JSON.parse(String(Zotero.Prefs.get(favoritePrefKey) || "[]"));
-      Zotero.Prefs.set(favoritePrefKey, JSON.stringify(change(data, getSelectedCollection())));
+      Zotero.Prefs.set(favoritePrefKey, JSON.stringify(change(data, col)));
     };
     const releaseMenu = spRegisterMenu({
       menuID: "refolio-favorite-collections-menu",
@@ -591,8 +629,8 @@ import { spRegisterMenu } from "../../../app/menus.ts";
         menus: [{
           menuType: "menuitem",
           l10nID: "stylepersonal-menu-add-favorite",
-          onShowing: (_event, context) => context.setVisible(isInFavorite() == 0),
-          onCommand: () => updateFavorites((data, col) => [{
+          onShowing: (_event, context) => context.setVisible(isInFavorite(context) == 0),
+          onCommand: (_event, context) => updateFavorites(context, (data, col) => [{
             type: col.objectType,
             key: col.key,
             libraryID: col.libraryID
@@ -600,8 +638,8 @@ import { spRegisterMenu } from "../../../app/menus.ts";
         }, {
           menuType: "menuitem",
           l10nID: "stylepersonal-menu-remove-favorite",
-          onShowing: (_event, context) => context.setVisible(isInFavorite() == 1),
-          onCommand: () => updateFavorites((data, col) => data.filter(i => i.key != col.key || i.libraryID != col.libraryID))
+          onShowing: (_event, context) => context.setVisible(isInFavorite(context) == 1),
+          onCommand: (_event, context) => updateFavorites(context, (data, col) => data.filter(i => i.key != col.key || i.libraryID != col.libraryID))
         }]
       }]
     });
@@ -614,6 +652,8 @@ import { spRegisterMenu } from "../../../app/menus.ts";
       splitterCleanup?.();
       splitterCleanup = undefined;
       Zotero.Prefs.unregisterObserver(observer);
+      stopWatching();
+      invalidator.cancel();
       root.querySelector("#" + id)?.remove();
       root.querySelector("#" + splitterID)?.remove();
       releaseMenu();
@@ -633,8 +673,9 @@ import { spRegisterMenu } from "../../../app/menus.ts";
       cleanups.push(await collectionItemCount(collectionsView, libraryView?.ownerDocument.defaultView ?? window));
     }
     const sortBy = getPref(`collectionItem.sortBy`);
-    if (sortCollectionItemEnabled && !collectionItemCountEnabled && sortBy && sortBy !== "No Sort") {
-      refreshCollectionsViewRenderer(collectionsView);
+    if (sortCollectionItemEnabled && sortBy && sortBy !== "No Sort") {
+      // Zotero loaded the tree before it could be sorted.
+      await reloadCollectionTree(collectionsView);
     }
     if (isEnabel("favoriteCollections")) {
       treeCleanups.push(await favoriteCollections(libraryView));

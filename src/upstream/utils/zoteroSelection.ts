@@ -38,9 +38,6 @@
   export function getFirstSelectedCollection(host: _ZoteroTypes.ZoteroPane | _ZoteroTypes.CollectionTree | undefined = defaultSelectionHost()) {
     return selectionValues(host, "getSelectedCollections", false)[0];
   }
-  export function getFirstSelectedCollectionID(host: _ZoteroTypes.ZoteroPane | _ZoteroTypes.CollectionTree | undefined = defaultSelectionHost()) {
-    return selectionValues(host, "getSelectedCollections", true)[0];
-  }
   export function getFirstSelectedCollectionOrSearch(host) {
     return selectionValues(host, "getSelectedCollections", false)[0] ?? selectionValues(host, "getSelectedSearches", false)[0];
   }

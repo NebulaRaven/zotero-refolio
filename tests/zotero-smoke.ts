@@ -179,6 +179,18 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
     assert(!tags.includes("#Renamed^") && !tags.includes("#Renamed^/Child"), "Target tags remain");
     assert(tags.includes("#Smoke(A)+Other"), "Unrelated tag was removed");
   });
+  await check('Removing automatic tags keeps the same tags added by hand', async () => {
+    const items: Zotero.Item[] = [];
+    for (const type of [0, 1]) {
+      const item = new Zotero.Item('journalArticle'); item.libraryID = libraryID;
+      item.setField('title', 'Automatic tag test ' + type); item.addTag('refolio-shared', type); await item.saveTx();
+      items.push(item);
+    }
+    try {
+      await Zotero.Tags.removeAutomaticFromLibrary(libraryID, () => {});
+      assert(JSON.stringify(items.map(item => item.hasTag('refolio-shared'))) === '[true,false]', 'Wrong tags were removed');
+    } finally { for (const item of items) await item.eraseTx(); }
+  });
   await check("Graph labels read native Zotero fields", async () => {
     assert(api.spGraphLabel(paper, "shortTitle") === "Source theory", "Short title mismatch");
     assert(api.spGraphLabel(paper, "extra") === "Dual continuum", "Extra label mismatch");
@@ -707,6 +719,22 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
       palette.querySelector('input')!.dispatchEvent(new win.KeyboardEvent('keyup', { key: 'Escape', code: 'Escape', bubbles: true }));
     }
     await waitFor(() => palette.style.display === 'none', 'Command palette did not close');
+  });
+  await check('The add-tags panel lists library tags, saves the chosen one and closes', async () => {
+    const panels = () => mainDocument.querySelectorAll('#AddTags-zotero-tag-selector-container');
+    const item = new Zotero.Item('journalArticle'); item.libraryID = libraryID;
+    item.setField('title', 'Add tags test'); await item.saveTx();
+    try {
+      await win.ZoteroPane.selectItem(item.id);
+      await addon.api.addTagsUI!.show();
+      const panel = await waitFor(() => [...panels()].find(node => node.querySelector('.tag-selector-list')), 'Tag list did not appear in the panel');
+      await capture('add-tags');
+      const selected = panel.querySelector('#selected-tags');
+      selected.value = 'refolio-panel'; selected.dispatchEvent(new win.Event('input', { bubbles: true }));
+      panel.querySelector('#add').click();
+      await waitFor(() => item.hasTag('refolio-panel'), 'The chosen tag was not saved', 50);
+      await waitFor(() => !panels().length, 'The add-tags panel did not close', 50);
+    } finally { panels().forEach(node => node.remove()); await item.eraseTx(); }
   });
   // Zotero builds plugin menus from popup events and may fold them into a "More" submenu. The checks
   // send those events instead of opening real popups, which close on their own when the window loses focus.

@@ -13,6 +13,12 @@
   // Item.getCollections() leaves out trashed collections, so items filed only there count as unfiled.
   const NOT_IN_COLLECTION = ` AND I.itemID NOT IN (SELECT itemID FROM collectionItems
     WHERE collectionID NOT IN (SELECT collectionID FROM deletedCollections))`;
+  /** Count the items a collection shows, those of its subcollections included while Zotero displays them. */
+  export function getCollectionItemCount(collection, zotero = Zotero): number {
+    return zotero.Prefs.get("recursiveCollections")
+      ? new Set(collection.getDescendents(false, "item", false).map(item => item.id)).size
+      : collection.getChildItems(true, false).length;
+  }
   /** Count the items a collection-tree row shows, or -1 when the row has no count. */
   export async function getCollectionRowItemCount(row, zotero = Zotero): Promise<number> {
     const libraryID = row.ref.libraryID ?? row.ref._libraryID;
@@ -26,9 +32,7 @@
       case "trash":
         return (await zotero.Items.getDeleted(libraryID, true)).length;
       case "collection":
-        return zotero.Prefs.get("recursiveCollections")
-          ? new Set(row.ref.getDescendents(false, "item", false).map(item => item.id)).size
-          : row.ref.getChildItems(true, false).length;
+        return getCollectionItemCount(row.ref, zotero);
       case "duplicates":
         return row.ref._sets ? Object.keys(row.ref._sets._objects).length : -1;
       case "recentlyRead":
@@ -38,8 +42,11 @@
     }
     return -1;
   }
-  /** Reset at once on the first change, then at most once per interval while changes keep arriving. */
-  export function createCountInvalidator(reset: () => void, interval: number) {
+  /**
+   * Reset at once on the first change, then at most once per interval while changes keep arriving.
+   * `owner` is the window that shows the counts: a timer of any other window would be lost when the user closes it.
+   */
+  export function createCountInvalidator(reset: () => void, interval: number, owner: Window) {
     let timer: number | undefined, pending = false;
     const notify = () => {
       if (timer !== undefined) {
@@ -47,7 +54,7 @@
         return;
       }
       reset();
-      timer = window.setTimeout(() => {
+      timer = owner.setTimeout(() => {
         timer = undefined;
         if (pending) {
           pending = false;
@@ -56,7 +63,7 @@
       }, interval);
     };
     const cancel = () => {
-      if (timer !== undefined) window.clearTimeout(timer);
+      if (timer !== undefined) owner.clearTimeout(timer);
       timer = undefined;
       pending = false;
     };

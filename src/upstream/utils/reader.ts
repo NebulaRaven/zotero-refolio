@@ -60,6 +60,10 @@
     }
     return instances;
   }
+  /** The reader shown in a window; the separate reader windows of Zotero 10 have no tabs. */
+  export function getWindowReader(win) {
+    return win.Zotero_Tabs ? Zotero.Reader.getByTabID(win.Zotero_Tabs.selectedID) : getReaderInstances().find(reader => reader._window === win);
+  }
   export function unregisterReaderEventListenersByPluginID(pluginID, readerAPI = Zotero.Reader) {
     const registry = readerAPI;
     const unregister = registry?._unregisterEventListenerByPluginID;

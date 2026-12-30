@@ -1,26 +1,27 @@
 import type { ElementProps, TagElementProps } from "zotero-plugin-toolkit";
 import type { NestedTagsControlIcon, TagElement } from '../../../types/ui.ts';
-import { requireItemsView } from "../../utils/zoteroPane.ts";
+import { refreshItemsViews,requireItemsView } from "../../utils/zoteroPane.ts";
 import { getPref,setPref } from "../../utils/prefs.ts";
 import ColorRNA_default from "color-rna";
 import { appendOwnedEntry } from "../../utils/ownedResource.ts";
 import { requireCollectionsView } from "../../utils/zoteroPane.ts";
 import { getElements } from "../../utils/dom.ts";
-import { getFirstSelectedCollectionID,getFirstSelectedLibraryID } from "../../utils/zoteroSelection.ts";
 import { getString, getErrorMessage } from "../../utils/locale.ts";
 import { buildMenuPopup } from "../../platform/zotero/menu.ts";
-import { spRemoveTags,spRenameTags,spTagWithin } from "../../../core/tags.ts";
+import { registerNotify } from "../../platform/zotero/notifier.ts";
+import { createCountInvalidator } from "../collections/collectionItemCountData.ts";
+import { spLibraryRenamePlan,spRemoveTags,spRenameTags,spRequireEditableLibrary,spTagWithin } from "../../../core/tags.ts";
 import { isEnabel,registerShortcut } from "../../utils/base.ts";
-import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
+import { getSelectedReaderAnnotations,getWindowReader } from "../../utils/reader.ts";
   // Tags of the items Zotero.Items.getAll() returns: every item of the library, child notes, attachments
   // and annotations included, except those in the trash.
-  const TAG_COUNTS = `SELECT T.name, COUNT(*) FROM items I
+  const TAG_ITEMS = `SELECT T.name, GROUP_CONCAT(I.itemID) FROM items I
     JOIN itemTags IT ON (IT.itemID=I.itemID) JOIN tags T ON (T.tagID=IT.tagID)
     WHERE I.libraryID=? AND I.itemID NOT IN (SELECT itemID FROM deletedItems)`;
-  // The items for which item.topLevelItem.inCollection() holds: top-level items filed directly in the
-  // collection, their child notes and attachments, and the annotations and embedded images below those.
-  const COLLECTION_TREE = `WITH RECURSIVE collectionTree(itemID) AS (
-      SELECT CI.itemID FROM collectionItems CI WHERE CI.collectionID=?
+  // The items for which item.topLevelItem.inCollection() holds for one of the collections: top-level items filed
+  // directly in them, their child notes and attachments, and the annotations and embedded images below those.
+  const collectionTree = (count: number) => `WITH RECURSIVE collectionTree(itemID) AS (
+      SELECT CI.itemID FROM collectionItems CI WHERE CI.collectionID IN (${Array(count).fill("?").join()})
         AND NOT EXISTS (SELECT 1 FROM itemNotes N WHERE N.itemID=CI.itemID AND N.parentItemID IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM itemAttachments A WHERE A.itemID=CI.itemID AND A.parentItemID IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM itemAnnotations X WHERE X.itemID=CI.itemID)
@@ -29,42 +30,51 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
       UNION SELECT C.itemID FROM itemAnnotations C JOIN collectionTree P ON (C.parentItemID=P.itemID)
     )`;
   const GROUP_BY_TAG = "GROUP BY T.name ORDER BY T.name";
-  /** Each tag with the number of items carrying it, in the library or under a collection's top-level items. */
-  export async function getTagCounts(libraryID: number, collectionID?: number, zotero = Zotero) {
-    const counts: Array<[tag: string, count: number]> = [];
-    const sql = collectionID
-      ? `${COLLECTION_TREE} ${TAG_COUNTS} AND I.itemID IN (SELECT itemID FROM collectionTree) ${GROUP_BY_TAG}`
-      : `${TAG_COUNTS} ${GROUP_BY_TAG}`;
+  /** Each tag with the ids of the items carrying it, in the library or under the collections' top-level items. */
+  export async function getTagItems(libraryID: number, collectionIDs?: number[], zotero = Zotero) {
+    const tags: Array<[tag: string, itemIDs: number[]]> = [];
+    const sql = collectionIDs
+      ? `${collectionTree(collectionIDs.length)} ${TAG_ITEMS} AND I.itemID IN (SELECT itemID FROM collectionTree) ${GROUP_BY_TAG}`
+      : `${TAG_ITEMS} ${GROUP_BY_TAG}`;
     // Zotero.DB.queryAsync() returns rows only for statements that start with SELECT, not WITH, so read them here.
-    await zotero.DB.queryAsync(sql, collectionID ? [collectionID, libraryID] : [libraryID], {
+    await zotero.DB.queryAsync(sql, [...collectionIDs ?? [], libraryID], {
       onRow: (row: mozIStorageRow) => {
-        counts.push([row.getUTF8String(0), row.getInt64(1)]);
+        tags.push([row.getUTF8String(0), row.getUTF8String(1).split(",").map(Number)]);
       }
     });
-    return counts;
+    return tags;
   }
+  /** One level of the nested tags. `path` is the tag up to that level without its #; `id` holds a full tag below it and the level. */
+  interface TagNode { number: number; items: Set<number>; children: Record<string, TagNode>; id: string; path: string; }
+  const getTagPath = (tag: string) => tag.replace(/^#\s*/, "");
   export var Tags = class _Tags {
     declare active: boolean;
     declare cleanups: Array<() => void | Promise<void>>;
     declare linkSymbol: string;
     declare props: { icon: { size: number; right: number; svg: string; }; item: { padding: number; }; tree: { size: number; }; color: { hover: string; select: string; }; sorted: string[]; };
-    declare plainTags: Array<[tag: string, count: number]>;
+    declare plainTags: Array<[tag: string, itemIDs: number[]]>;
     declare searchJoinMode: "all" | "any";
     declare annotationsID: string;
     declare nestedTagsID: string;
-    declare state: Record<string, any>;
-    declare tagsIn: { items: string[]; collection: string[]; };
-    declare tagsIns: Map<string, { collection: string[]; items: string[] }>;
-    declare _nestedTagsCache: { key: any; result: {}; } | null;
+    declare state: Record<string, { select?: boolean; collapse?: boolean }>;
+    /** Paths carried by the listed items, and by items that only the tag filter hides; parent levels included. */
+    declare tagsIn: { items: Set<string>; collection: Set<string>; };
+    declare tagsIns: Map<string, { items: Set<string>; collection: Set<string> }>;
     declare _cachedSortMode: number | null;
-    declare getTagPrefixes: () => any[];
     declare containerID: string;
     declare onSelect: any;
-    declare collectionItems: any;
-    declare nestedTags: any;
+    declare nestedTags: Record<string, TagNode>;
     declare nestedTagsContainer: HTMLElement;
     declare container: HTMLElement;
-    declare searchText: string;
+    declare libraryID: number | undefined;
+    private searchText = "";
+    private searchInvalid = false;
+    private matchesSearch: ((segment: string) => boolean) | undefined;
+    /** The items of each collection tree row in view, before and after the tag filter. */
+    private rowItems = new Map<string, { all: Zotero.Item[]; shown: Zotero.Item[] }>();
+    private viewID: string | undefined;
+    private updateTimer: number | undefined;
+    private changing = false;
     private timers = new Set<number>();
     private renderGeneration = 0;
     private initGeneration = 0;
@@ -72,7 +82,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
     schedule(callback: () => void | Promise<void>, delay = 0) {
       if (!this.active) return undefined;
       const generation = this.renderGeneration;
-      const timer = window.setTimeout(() => {
+      const timer = this.window.setTimeout(() => {
         this.timers.delete(timer);
         Promise.resolve().then(() => {
           if (this.active && generation === this.renderGeneration) return callback();
@@ -83,18 +93,24 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
     }
     cancelTimer(timer: number | undefined) {
       if (timer === undefined) return;
-      window.clearTimeout(timer);
+      this.window.clearTimeout(timer);
       this.timers.delete(timer);
     }
     clearRenderTimers() {
       this.renderGeneration++;
-      for (const timer of this.timers) window.clearTimeout(timer);
+      for (const timer of this.timers) this.window.clearTimeout(timer);
       this.timers.clear();
+      this.updateTimer = undefined;
     }
 
     declare libraryView: _ZoteroTypes.LibraryView | undefined;
-    constructor(containerID = "zotero-tag-selector", onSelect: ((textTag: string) => void) | undefined = undefined, libraryView?: _ZoteroTypes.LibraryView) {
+    /** The window that shows the panel. */
+    declare window: Window;
+    /** A panel with an onSelect callback only offers the tags of `libraryID`; without one it filters the items list. */
+    constructor(containerID = "zotero-tag-selector", onSelect: ((textTag: string) => void) | undefined = undefined, libraryView?: _ZoteroTypes.LibraryView, libraryID?: number, owner: Window = libraryView?.ownerDocument.defaultView ?? window) {
       this.libraryView = libraryView;
+      this.window = owner;
+      this.libraryID = libraryID;
       this.active = true;
       this.cleanups = [];
       this.linkSymbol = "/";
@@ -122,29 +138,15 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
       this.annotationsID = "zotero-item-pane-message-box";
       this.nestedTagsID = "nested-tags-container";
       /**
-       * 用于记录层级标签的选择状态和折叠状态，使得刷新时候保持
+       * 用于记录层级标签的选择状态和折叠状态，使得刷新时候保持，以标签路径为键
        */
-      this.state = {};
+      this.state = Object.create(null);
       this.tagsIn = {
-        items: [],
-        collection: []
+        items: new Set(),
+        collection: new Set()
       };
       this.tagsIns = new Map();
-      this._nestedTagsCache = null;
       this._cachedSortMode = null;
-      /**
-       * 用于获取标签的开头
-       * 从[plainTag, index]解析，记录在this.state里
-       * @returns
-       */
-      this.getTagPrefixes = () => {
-        const selectedKeys = Object.keys(this.state).filter(key => this.state[key].select);
-        if (selectedKeys.length == 0) {
-          return [];
-        }
-        const tagStartArr = selectedKeys.map(k => this.key2tag(k));
-        return tagStartArr;
-      };
       this.containerID = containerID;
       this.onSelect = onSelect;
       this.props.icon.svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${this.props.icon.size}" height="${this.props.icon.size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="svg-icon right-triangle"><path d="M3 8L12 17L21 8"></path></svg>`;
@@ -160,9 +162,8 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
      */
     prepare() {
       const c = new ColorRNA_default(this.props.color.select);
-      const displayAllTags = Zotero.Prefs.get("tagSelector.displayAllTags");
       const [red, green, blue] = c.rgb();
-      const doc = this.libraryView?.ownerDocument ?? document;
+      const doc = this.window.document;
       const styles = ztoolkit.UI.createElement(doc, "style", {
         namespace: "html",
         id: `${this.containerID}-nested-tags-style`,
@@ -200,8 +201,10 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
           }
           #${this.nestedTagsID} .item.not-in-collection {
             opacity: .23;
-            ${displayAllTags ? "" : "display: none;"}
             cursor: default;
+          }
+          #${this.nestedTagsID}:not(.display-all-tags) .item.not-in-collection {
+            display: none;
           }
           #${this.nestedTagsID} .item.selected {
             color: white;
@@ -238,22 +241,21 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
       if (this.onSelect) {
         return;
       }
-      const filterItems = async (items: Zotero.Item[], row: Zotero.CollectionTreeRow) => {
-        if (!this.active || (this.libraryView && !this.libraryView.getCollectionTreeRows().includes(row))) return items;
-        this.collectionItems ??= items;
-        const prefixes = this.getTagPrefixes();
-        if (!prefixes.length) return items;
-        const search = row.isFeeds() ? new Zotero.Search() : new Zotero.Search({ libraryID: row.ref.libraryID });
-        if (row.isFeeds()) search.addCondition("feed", "true");
-        if (row.isTrash()) search.addCondition("deleted", "true");
-        const scope = await row.getSearchObject();
-        if (!this.active) return items;
-        search.setScope(scope, true);
-        search.addCondition("joinMode", this.searchJoinMode);
-        for (const tag of prefixes) search.addCondition("tag", "contains", tag);
-        const ids = new Set(await search.search());
-        if (!this.active) return items;
-        return items.filter(item => ids.has(item.id));
+      const filterItems = (items: Zotero.Item[], row: Zotero.CollectionTreeRow) => {
+        const rows = this.getRows();
+        if (!this.active || !rows.includes(row)) return items;
+        const viewID = rows.map(({ id }) => id).sort().join();
+        if (viewID !== this.viewID) {
+          // Tags selected in another collection may not even be listed in this one.
+          this.viewID = viewID;
+          this.clearSelect();
+          this.rowItems.clear();
+        }
+        const selected = this.getSelectedPaths();
+        const shown = selected.length ? items.filter(item => this.matchesSelection(item, selected)) : items;
+        this.rowItems.set(row.id, { all: items, shown });
+        this.queueTagsUpdate();
+        return shown;
       };
       // The zotero-patches feature installs the getItems patch before the nested-tags feature starts.
       this.cleanups.push(appendOwnedEntry(addon.data.patch.getItems!.data, filterItems));
@@ -263,6 +265,19 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
       this.cleanups.push(() => {
         collectionsView.onSelect.removeListener(changed);
       });
+      const logFailure = (error: unknown) => ztoolkit.log("Nested tag update failed", error);
+      const tagChanges = createCountInvalidator(() => { this.reload().catch(logFailure); }, 1000, this.window);
+      this.cleanups.push(() => tagChanges.cancel(), registerNotify(["item-tag", "collection-item", "item"], (event, type) => {
+        // Of the item events only these change which items count; tag edits send "item-tag" as well.
+        if (type !== "item" || event === "trash" || event === "restore") tagChanges.notify();
+      }));
+      for (const pref of ["tagSelector.displayAllTags", "recursiveCollections"]) {
+        const observer = Zotero.Prefs.registerObserver(pref, () => {
+          // The panel is rebuilt when the user switches back to it from the native list.
+          if (this.nestedTagsContainer?.style.display !== "none") this.init(true).catch(logFailure);
+        });
+        this.cleanups.push(() => Zotero.Prefs.unregisterObserver(observer));
+      }
     }
     destroy() {
       if (!this.active) {
@@ -287,19 +302,49 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
           element.style.display = "";
         }
       });
-      this.collectionItems = undefined;
+      this.rowItems.clear();
       this.plainTags = [];
       this.tagsIn = {
-        items: [],
-        collection: []
+        items: new Set(),
+        collection: new Set()
       };
       this.tagsIns = new Map();
-      this._nestedTagsCache = null;
-      this.state = {};
+      this.state = Object.create(null);
       this.onSelect = undefined;
       if (addon.api.tagsUI === this) {
         delete addon.api.tagsUI;
       }
+    }
+    /** The collection tree rows whose items the list shows; several when the user selects several. */
+    private getRows(): Zotero.CollectionTreeRow[] {
+      if (this.onSelect) return [];
+      const itemsView = this.libraryView?.itemsView ?? ZoteroPane.itemsView;
+      return itemsView && itemsView.collectionTreeRows || [];
+    }
+    private async refreshItems() {
+      await (this.libraryView?.itemsView ?? requireItemsView()).refreshAndMaintainSelection();
+    }
+    private getSelectedPaths() {
+      return Object.keys(this.state).filter(path => this.state[path].select);
+    }
+    /** The paths of an item's nested tags; those of a PDF's annotations count for the PDF as well. */
+    private getItemPaths(item: Zotero.Item) {
+      const tags = item.getTags().map(({ tag }) => tag);
+      if (item.isPDFAttachment()) {
+        for (const annotation of item.getAnnotations()) tags.push(...annotation.getTags().map(({ tag }) => tag));
+      }
+      return tags.filter(tag => _Tags.getTagMatch(tag)).map(getTagPath);
+    }
+    private matchesSelection(item: Zotero.Item, selected: string[]) {
+      const paths = this.getItemPaths(item);
+      const matches = (parent: string) => paths.some(path => spTagWithin(path, parent, this.linkSymbol));
+      return this.searchJoinMode === "any" ? selected.some(matches) : selected.every(matches);
+    }
+    private queueTagsUpdate() {
+      this.updateTimer ??= this.schedule(() => {
+        this.updateTimer = undefined;
+        if (this.nestedTagsContainer?.style.display !== "none") this.updateTagsIn();
+      });
     }
     /**
      * 确保container已初始化
@@ -311,8 +356,12 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
         return;
       }
       const generation = ++this.initGeneration;
-      this.container ??= (this.libraryView ? this.libraryView.getElement(this.containerID) : document.querySelector<HTMLElement>("#" + this.containerID))!;
-      if (!this.container) return;
+      if (!this.container) {
+        this.container = (this.libraryView ? this.libraryView.getElement(this.containerID) : this.window.document.querySelector<HTMLElement>("#" + this.containerID))!;
+        if (!this.container) return;
+        this.restoreWhenRedrawn();
+      }
+      await this.readRowItems();
       const plainTags = await this.getPlainTags();
       if (!this.active || generation !== this.initGeneration) {
         return;
@@ -325,81 +374,141 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
         // this._state == JSON.stringify(this.state)
         // 未处于当前视图
         this.nestedTagsContainer?.style.display == "none") {
-          getElements<TagElement>(this.nestedTagsContainer?.querySelectorAll(".item") || []).forEach(e => e.update());
+          this.updateNodes();
           return;
         }
       }
       this.plainTags = plainTags;
+      const filterChanged = this.dropMissingSelection();
       getElements(this.container.children).forEach(e => e.style.display = "none");
       this.nestedTags = this.getNestedTags();
-      if (!this.active) {
-        return;
-      }
       this.refresh();
+      if (filterChanged) await this.refreshItems();
+    }
+    /**
+     * Read the items of the rows again, which passes them through the filter of this panel.
+     * Zotero adds new items to the list without asking the row, and may have loaded the list before this panel existed.
+     */
+    private async readRowItems(rows = this.getRows()) {
+      await Promise.all(rows.map(row => row.getItems()));
+    }
+    /** Zotero draws its tag selector into an emptied element when the user shows it again. */
+    private restoreWhenRedrawn() {
+      const observer = new this.container.ownerDocument.defaultView!.MutationObserver(() => {
+        if (this.nestedTagsContainer && !this.nestedTagsContainer.isConnected && this.container.querySelector(".tag-selector")) {
+          this.init(true).catch(error => ztoolkit.log("Nested tag update failed", error));
+        }
+      });
+      observer.observe(this.container, { childList: true });
+      this.cleanups.push(() => observer.disconnect());
+    }
+    /** Show tag changes made elsewhere, leaving the search box and the scroll position alone. */
+    async reload() {
+      if (!this.active || this.changing) return;
+      if (!this.nestedTagsContainer) return this.init();
+      if (!this.nestedTagsContainer.isConnected || this.nestedTagsContainer.style.display === "none") return;
+      const generation = ++this.initGeneration;
+      // Zotero lists duplicates anew only when items are trashed or restored. Reading them here would search the
+      // whole library again, and until that ends a click selects a single item instead of its set.
+      await this.readRowItems(this.getRows().filter(row => !row.isDuplicates()));
+      const plainTags = await this.getPlainTags();
+      if (!this.active || generation !== this.initGeneration) return;
+      const filtered = this.getSelectedPaths().length > 0;
+      this.plainTags = plainTags;
+      this.dropMissingSelection();
+      this.nestedTags = this.getNestedTags();
+      this.renderTags();
+      this.tagsIns = new Map();
+      this.updateTagsIn();
+      // Items that gained or lost a selected tag enter or leave the list.
+      if (filtered) await this.refreshItems();
     }
     clearSelect() {
       Object.keys(this.state).forEach(key => this.state[key].select = false);
     }
-    async getPlainTags() {
-      let func;
-      if (this.searchText && this.searchText.trim().length) {
-        let regex;
-        const res = this.searchText.match(/\/(.+)\/(\w*)/);
-        if (res) {
-          regex = new RegExp(res[1], res[2]);
+    /** Unselect tags that no longer exist in view, which the user could not unselect. Returns whether there were any. */
+    private dropMissingSelection() {
+      const missing = this.getSelectedPaths().filter(parent => !this.plainTags.some(([tag]) => spTagWithin(getTagPath(tag), parent, this.linkSymbol)));
+      for (const path of missing) this.state[path].select = false;
+      return missing.length > 0;
+    }
+    /** Text between slashes is a regular expression; other text is matched as typed, ignoring case. */
+    setSearch(text: string) {
+      this.searchText = text;
+      this.searchInvalid = false;
+      this.matchesSearch = undefined;
+      if (!text.trim()) return;
+      const pattern = text.trim().match(/^\/(.+)\/(\w*)$/);
+      if (!pattern) {
+        const typed = text.toLowerCase();
+        this.matchesSearch = segment => segment.toLowerCase().includes(typed);
+        return;
+      }
+      try {
+        const regex = new RegExp(pattern[1], pattern[2]);
+        this.matchesSearch = segment => {
           // One pattern serves every tag; a global or sticky one must not resume where the last tag left off.
-          func = s => {
-            regex.lastIndex = 0;
-            return regex.test(s);
-          };
-        } else {
-          regex = new RegExp(this.searchText, "i");
-          func = s => s.match(regex);
+          regex.lastIndex = 0;
+          return regex.test(segment);
+        };
+      } catch {
+        // renderTags() tells the user about the pattern.
+        this.searchInvalid = true;
+        this.matchesSearch = () => false;
+      }
+    }
+    /** The libraries whose tags the panel lists, each with the collections it is limited to, or undefined for all of it. */
+    private getScope() {
+      const scope = new Map<number, Set<number> | undefined>();
+      const displayAllTags = Zotero.Prefs.get("tagSelector.displayAllTags"), recursive = Zotero.Prefs.get("recursiveCollections");
+      for (const row of this.getRows()) {
+        // The row for all feeds belongs to no library.
+        const libraryID: number = row.ref.libraryID ?? Zotero.Libraries.userLibraryID;
+        if (displayAllTags || !row.isCollection()) {
+          scope.set(libraryID, undefined);
+          continue;
+        }
+        const collectionIDs = scope.has(libraryID) ? scope.get(libraryID) : new Set<number>();
+        // Another selected row already covers the whole library.
+        if (!collectionIDs) continue;
+        const collection = row.ref as Zotero.Collection;
+        collectionIDs.add(collection.id);
+        if (recursive) for (const { id } of collection.getDescendents(false, "collection", false)) collectionIDs.add(id);
+        scope.set(libraryID, collectionIDs);
+      }
+      if (!scope.size) scope.set(this.libraryID ?? Zotero.Libraries.userLibraryID, undefined);
+      return scope;
+    }
+    /** Every nested tag in scope with the ids of its items, sorted by name. */
+    async getPlainTags() {
+      const found = new Map<string, number[]>();
+      for (const [libraryID, collectionIDs] of this.getScope()) {
+        for (const [tag, itemIDs] of await getTagItems(libraryID, collectionIDs && [...collectionIDs])) {
+          if (_Tags.getTagMatch(tag)) found.set(tag, [...found.get(tag) ?? [], ...itemIDs]);
         }
       }
-      const collectionID = getFirstSelectedCollectionID(this.libraryView?.collectionsView);
-      const displayAllTags = Zotero.Prefs.get("tagSelector.displayAllTags");
-      const libraryID = getFirstSelectedLibraryID(this.libraryView?.collectionsView) ?? Zotero.Libraries.userLibraryID;
-      let plainTags = await getTagCounts(libraryID, collectionID && !displayAllTags ? collectionID : undefined);
-      plainTags = plainTags.filter(([tag]) => {
-        return _Tags.getTagMatch(tag);
-      });
-      if (func) {
-        plainTags = plainTags.filter(([tag]) => {
-          return tag.split(this.linkSymbol).find(s => func(s));
-        });
-      }
-      return plainTags;
+      return [...found].sort(([a], [b]) => a < b ? -1 : 1);
     }
-    key2tag(key) {
-      const [plainTag, index] = JSON.parse(key);
-      return plainTag.split(this.linkSymbol).slice(0, index + 1).join(this.linkSymbol);
-    }
+    /** The tags that match the search text as a tree. A level counts each item below it once. */
     getNestedTags() {
-      const cacheKey = JSON.stringify(this.plainTags);
-      if (this._nestedTagsCache && this._nestedTagsCache.key === cacheKey) {
-        return this._nestedTagsCache.result;
-      }
-      const nestedTags = {};
-      for (let i = 0; i < this.plainTags.length; i++) {
-        const [plainTag, count] = this.plainTags[i];
-        const splitTags = plainTag.replace(/^#\s*/, "").split(this.linkSymbol);
-        let _nestedTags = nestedTags;
+      const nestedTags: Record<string, TagNode> = Object.create(null);
+      for (const [plainTag, itemIDs] of this.plainTags) {
+        if (this.matchesSearch && !plainTag.split(this.linkSymbol).some(this.matchesSearch)) continue;
+        const splitTags = getTagPath(plainTag).split(this.linkSymbol);
+        let children = nestedTags;
         for (let j = 0; j < splitTags.length; j++) {
-          const temp = _nestedTags[splitTags[j]] ??= {
+          const node = children[splitTags[j]] ??= {
             number: 0,
-            children: {},
-            // 用于区分当前分级标签，也用于和filter通信
-            id: JSON.stringify([plainTag, j])
+            items: new Set(),
+            children: Object.create(null),
+            id: JSON.stringify([plainTag, j]),
+            path: splitTags.slice(0, j + 1).join(this.linkSymbol)
           };
-          temp.number += count;
-          _nestedTags = temp.children;
+          for (const itemID of itemIDs) node.items.add(itemID);
+          node.number = node.items.size;
+          children = node.children;
         }
       }
-      this._nestedTagsCache = {
-        key: cacheKey,
-        result: nestedTags
-      };
       return nestedTags;
     }
     /**
@@ -444,49 +553,35 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
       _Tags.tagMatchCache = { rawString, regex };
       return regex;
     }
-    updateTagsIn(sortedItems?) {
-      if (!this.collectionItems) {
+    updateTagsIn() {
+      if (!this.rowItems.size) {
         return;
       }
-      if (!sortedItems) {
-        const viewIDs = new Set();
-        for (const item of (this.libraryView?.itemsView ?? ZoteroPane).getSortedItems()) {
-          viewIDs.add(item.id);
+      const rows = [...this.rowItems.values()];
+      const all = new Set(rows.flatMap(row => row.all)), shown = new Set(rows.flatMap(row => row.shown));
+      const ids = (items: Set<Zotero.Item>) => Array.from(items, item => item.id).sort((a, b) => a - b);
+      const cacheKey = JSON.stringify([ids(all), ids(shown)]);
+      let tagsIn = this.tagsIns.get(cacheKey);
+      if (!tagsIn) {
+        tagsIn = {
+          items: new Set(),
+          collection: new Set()
+        };
+        for (const item of all) {
+          const paths = shown.has(item) ? tagsIn.items : tagsIn.collection;
+          for (const path of this.getItemPaths(item)) {
+            if (paths.has(path)) continue;
+            const segments = path.split(this.linkSymbol);
+            segments.forEach((_, index) => paths.add(segments.slice(0, index + 1).join(this.linkSymbol)));
+          }
         }
-        sortedItems = this.collectionItems.filter(item => viewIDs.has(item.id) || viewIDs.has(item.parentID));
+        if (this.tagsIns.size >= 50) this.tagsIns.delete(this.tagsIns.keys().next().value!);
+        this.tagsIns.set(cacheKey, tagsIn);
       }
-      const ids = (items: Zotero.Item[]) => items.map(item => item.id).sort((a, b) => a - b);
-      const cacheKey = JSON.stringify([ids(this.collectionItems), ids(sortedItems)]);
-      const cached = this.tagsIns.get(cacheKey);
-      if (cached) {
-        this.tagsIn = cached;
-        return;
-      }
-      this.tagsIn = {
-        items: [],
-        collection: []
-      };
-      const sortedIDs = new Set(sortedItems.map(item => item.id));
-      const collectedTags = { collection: new Set<string>(), items: new Set<string>() };
-      this.collectionItems.reduce((tagsIn, item) => {
-        let tagIn = "collection";
-        if (sortedIDs.has(item.id)) {
-          tagIn = "items";
-        }
-        item.getTags().forEach(tag => tagsIn[tagIn].add(tag.tag));
-        if (item.isPDFAttachment()) {
-          item.getAnnotations().forEach(annoItem => {
-            annoItem.getTags().forEach(tag => tagsIn[tagIn].add(tag.tag));
-          });
-        }
-        return tagsIn;
-      }, collectedTags);
-      this.tagsIn = {
-        collection: Array.from(collectedTags.collection).sort(),
-        items: Array.from(collectedTags.items).sort() || []
-      };
-      if (this.tagsIns.size >= 50) this.tagsIns.delete(this.tagsIns.keys().next().value);
-      this.tagsIns.set(cacheKey, this.tagsIn);
+      this.tagsIn = tagsIn;
+      this.updateNodes();
+    }
+    private updateNodes() {
       getElements<TagElement>(this.nestedTagsContainer?.querySelectorAll(".item") || []).forEach(e => e.update());
     }
     /**
@@ -504,7 +599,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
       const nestedTagsContainer = this.nestedTagsContainer = ztoolkit.UI.appendElement({
         tag: "div",
         id: this.nestedTagsID,
-        classList: ["nested-tags"],
+        classList: ["nested-tags"].concat(Zotero.Prefs.get("tagSelector.displayAllTags") ? ["display-all-tags"] : []),
         styles: {
           height: "100px",
           // overflowY: "hidden",
@@ -530,10 +625,9 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
         listeners: [{
           type: "dblclick",
           listener: async () => {
-            this.searchText = "";
+            this.setSearch("");
             this.clearSelect();
-            await (this.libraryView?.itemsView ?? requireItemsView()).refreshAndMaintainSelection();
-            this.updateTagsIn();
+            await this.refreshItems();
             await this.init(true);
           }
         }]
@@ -557,9 +651,12 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
                 type: "search",
                 placeholder: getString("filter-nested-tags")
               },
+              properties: {
+                value: this.searchText
+              },
               listeners: [{
                 type: "input",
-                listener: async () => {
+                listener: () => {
                   const inputNode = searchBox.querySelector("input");
                   const clearNode = searchBox.querySelector(".clear");
                   const searchText = inputNode.value;
@@ -569,40 +666,24 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
                     clearNode.style.display = "none";
                   }
                   cancelTimer(timer);
-                  timer = schedule(async () => {
-                    this.searchText = searchText;
-                    const generation = this.renderGeneration;
-                    const plainTags = await this.getPlainTags();
-                    if (!this.active || generation !== this.renderGeneration || inputNode.value !== searchText) return;
-                    this.plainTags = plainTags;
-                    this.nestedTags = this.getNestedTags();
-                    box.replaceChildren();
-                    this.render(box, this.nestedTags, 0);
-                  }, 500);
+                  timer = schedule(() => this.search(searchText), 500);
                 }
               }]
             }, {
               tag: "div",
               classList: ["search-cancel-button", "clear"],
               styles: {
-                display: "none"
+                display: this.searchText ? "" : "none"
               },
               listeners: [{
                 type: "click",
-                listener: async () => {
+                listener: () => {
                   const inputNode = searchBox.querySelector("input");
                   const clearNode = searchBox.querySelector(".clear");
                   inputNode.value = "";
                   clearNode.style.display = "none";
                   cancelTimer(timer);
-                  this.searchText = "";
-                  const generation = this.renderGeneration;
-                  const plainTags = await this.getPlainTags();
-                  if (!this.active || generation !== this.renderGeneration || inputNode.value !== "") return;
-                  this.plainTags = plainTags;
-                  this.nestedTags = this.getNestedTags();
-                  box.replaceChildren();
-                  this.render(box, this.nestedTags, 0);
+                  this.search("");
                 }
               }]
             }]
@@ -611,9 +692,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
       }, this.nestedTagsContainer);
       const tagSelector = this.container.querySelector<HTMLElement>(".tag-selector")!;
       this.updateTagsIn();
-      this._cachedSortMode = Number(getPref(`nestedTags.sorted`));
-      this.render(box, this.nestedTags, 0);
-      this._cachedSortMode = null;
+      this.renderTags();
       const icons = {
         sort: `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="svg-icon lucide-sort-asc"><path d="M11 11h4"></path><path d="M11 15h7"></path><path d="M11 19h10"></path><path d="M9 7 6 4 3 7"></path><path d="M6 6v14"></path></svg>`,
         nest: `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="svg-icon lucide-folder-tree"><path d="M13 10h7a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-2.5a1 1 0 0 1-.8-.4l-.9-1.2A1 1 0 0 0 15 3h-2a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z"></path><path d="M13 21h7a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1h-2.88a1 1 0 0 1-.9-.55l-.44-.9a1 1 0 0 0-.9-.55H13a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z"></path><path d="M3 3v2c0 1.1.9 2 2 2h3"></path><path d="M3 3v13c0 1.1.9 2 2 2h3"></path></svg>`,
@@ -657,7 +736,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
                   attributes: {
                     label: this.props.sorted[i],
                     type: "checkbox",
-                    checked: getPref(`nestedTags.sorted`) == String(i)
+                    checked: getPref(`nestedTags.sorted`) == String(i) || undefined
                   },
                   listeners: [{
                     type: "command",
@@ -674,6 +753,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
                 }
               }
               const menuPopup = buildMenuPopup({
+                window: this.window,
                 x,
                 y
               }, children);
@@ -767,31 +847,32 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
         }]
       }, this.container.childNodes[0]);
     }
-    /**
-     * 从给定的items找出包含标签的
-     */
-    filterItemsByTagStart(items, tagStart) {
-      const filterItems: Zotero.Item[] = [];
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        if (item.getTags && item.getTags().find(tag => tag.tag.startsWith(tagStart))) {
-          filterItems.push(item);
-        }
-        if (item.isPDFAttachment()) {
-          let flag = false;
-          item.getAnnotations().forEach(annoItem => {
-            annoItem.getTags().forEach(tag => {
-              if (tag.tag.startsWith(tagStart)) {
-                flag = true;
-              }
-            });
-          });
-          if (flag) {
-            filterItems.push(item);
+    private search(text: string) {
+      this.setSearch(text);
+      this.nestedTags = this.getNestedTags();
+      this.renderTags();
+    }
+    /** Draw this.nestedTags into the existing panel. */
+    private renderTags() {
+      const box = this.nestedTagsContainer.querySelector<HTMLElement>(".nested-tags-box")!;
+      const { scrollTop } = box;
+      box.replaceChildren();
+      if (this.searchInvalid) {
+        ztoolkit.UI.appendElement({
+          tag: "div",
+          styles: {
+            opacity: ".6"
+          },
+          properties: {
+            textContent: getString("ui-tag-search-invalid")
           }
-        }
+        }, box);
+        return;
       }
-      return filterItems;
+      this._cachedSortMode = Number(getPref(`nestedTags.sorted`));
+      this.render(box, this.nestedTags, 0);
+      this._cachedSortMode = null;
+      box.scrollTop = scrollTop;
     }
     /**
      * 用于渲染一个父节点下的一个层级的标签
@@ -800,14 +881,14 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
      * @param children
      * @param margin
      */
-    render(parent, children, margin = 0) {
+    render(parent, children: Record<string, TagNode>, margin = 0) {
       const sortedTags = this.getSortedTags(children);
       for (const tag of sortedTags) {
-        const key = children[tag].id;
+        const key = children[tag].path;
         (this.state[key] ??= {}).collapse ??= true;
         const itemNode = ztoolkit.UI.appendElement({
           tag: "div",
-          classList: ["item", "not-in-collection"].concat(this.state[key].select ? ["selected"] : []),
+          classList: ["item"],
           styles: {
             borderRadius: "3px",
             height: "1.8em",
@@ -845,31 +926,24 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
                 listeners: [{
                   type: "click",
                   listener: async event => {
-                    const ctrlKey = Zotero.isMac ? event.metaKey : event.ctrlKey;
-                    this.searchJoinMode = ctrlKey ? "any" : "all";
-                    if (itemNode.classList.contains("selected")) {
-                      itemNode.classList.remove("selected");
-                    } else {
-                      itemNode.classList.add("selected");
-                    }
                     if (this.onSelect) {
+                      itemNode.classList.toggle("selected");
                       const [plainTag, index] = JSON.parse(children[tag].id);
                       const textTag = plainTag[0] + plainTag.slice(1).split("/").slice(0, index + 1).join("/");
                       this.onSelect(textTag);
-                    } else {
-                      if (itemNode.classList.contains("not-in-collection")) {
-                        return;
-                      }
-                      if (itemNode.classList.contains("not-in-items") && !ctrlKey) {
-                        this.clearSelect();
-                      }
-                      if (this.state[key].select) {
-                        this.state[key].select = false;
-                      } else {
-                        this.state[key].select = true;
-                      }
-                      await (this.libraryView?.itemsView ?? requireItemsView()).refreshAndMaintainSelection();
+                      return;
                     }
+                    if (itemNode.classList.contains("not-in-collection")) {
+                      return;
+                    }
+                    const ctrlKey = Zotero.isMac ? event.metaKey : event.ctrlKey;
+                    this.searchJoinMode = ctrlKey ? "any" : "all";
+                    if (itemNode.classList.contains("not-in-items") && !ctrlKey) {
+                      this.clearSelect();
+                    }
+                    this.state[key].select = !this.state[key].select;
+                    this.updateNodes();
+                    await this.refreshItems();
                   }
                 }, {
                   type: "mouseup",
@@ -880,9 +954,14 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
                       const [plainTag, index] = JSON.parse(children[tag].id);
                       const orignalTagName = plainTag[0] + plainTag.slice(1).split("/").slice(0, index + 1).join("/");
                       const orignalEndTagName = orignalTagName.split("/").slice(-1)[0];
-                      const libraryID = getFirstSelectedLibraryID(this.libraryView?.collectionsView) ?? Zotero.Libraries.userLibraryID;
-                      const matchedTags = (await Zotero.Tags.getAll(libraryID)).map(entry => entry.tag).filter(name => spTagWithin(name, orignalTagName, this.linkSymbol));
+                      const matchedTags = new Set<string>(), libraryIDs: number[] = [];
+                      for (const libraryID of this.getScope().keys()) {
+                        const names = (await Zotero.Tags.getAll(libraryID)).map(entry => entry.tag).filter(name => spTagWithin(name, orignalTagName, this.linkSymbol));
+                        if (names.length) libraryIDs.push(libraryID);
+                        for (const name of names) matchedTags.add(name);
+                      }
                       buildMenuPopup({
+                        window: this.window,
                         x,
                         y
                       }, [{
@@ -912,10 +991,12 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
                             await io.unloadLock!.promise;
                             const newTagName = io.tagName;
                             if (io._lastButtonId === "tag-rename" && orignalTagName !== newTagName) {
-                              try {
-                                await spRenameTags(Zotero, libraryID, orignalTagName, newTagName, this.linkSymbol);
-                                await this.init(true);
-                              } catch (error) { window.alert(getErrorMessage(error)); }
+                              await this.changeTags(async () => {
+                                // A library that cannot take the new name keeps the others from being changed as well.
+                                for (const libraryID of libraryIDs) await spLibraryRenamePlan(Zotero, libraryID, orignalTagName, newTagName, this.linkSymbol);
+                                for (const libraryID of libraryIDs) await spRenameTags(Zotero, libraryID, orignalTagName, newTagName, this.linkSymbol);
+                                this.moveState(getTagPath(orignalTagName), getTagPath(newTagName.trim()));
+                              });
                             }
                           }
                         }]
@@ -930,7 +1011,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
                             const oldColor = addon.api.storage?.get({
                               key: "Coloring"
                             }, orignalTagName)?.color;
-                            const newColor = window.prompt(getString("ui-enter-tag-color"), oldColor || "");
+                            const newColor = this.window.prompt(getString("ui-enter-tag-color"), oldColor || "");
                             if (newColor) {
                               await addon.api.storage?.set({
                                 key: "Coloring"
@@ -938,7 +1019,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
                                 color: newColor
                               });
                             }
-                            await (this.libraryView?.itemsView ?? requireItemsView()).refreshAndMaintainSelection();
+                            await refreshItemsViews();
                           }
                         }]
                       }, {
@@ -975,11 +1056,11 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
                         listeners: [{
                           type: "command",
                           listener: async () => {
-                            if (window.confirm(getString(matchedTags.length > 1 ? "ui-remove-tags-confirm" : "ui-remove-tag-confirm", { args: { tag: orignalTagName, count: matchedTags.length } }))) {
-                              try {
-                                await spRemoveTags(Zotero, libraryID, orignalTagName, this.linkSymbol);
-                                await this.init(true);
-                              } catch (error) { window.alert(getErrorMessage(error)); }
+                            if (this.window.confirm(getString(matchedTags.size > 1 ? "ui-remove-tags-confirm" : "ui-remove-tag-confirm", { args: { tag: orignalTagName, count: matchedTags.size } }))) {
+                              await this.changeTags(async () => {
+                                for (const libraryID of libraryIDs) spRequireEditableLibrary(Zotero, libraryID);
+                                for (const libraryID of libraryIDs) await spRemoveTags(Zotero, libraryID, orignalTagName, this.linkSymbol);
+                              });
                             }
                           }
                         }]
@@ -995,7 +1076,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
                           listener: async () => {
                             this.clearSelect();
                             await this.init(true);
-                            await (this.libraryView?.itemsView ?? requireItemsView()).refreshAndMaintainSelection();
+                            await this.refreshItems();
                           }
                         }]
                       }]);
@@ -1016,39 +1097,24 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
             }]
           }]
         }, parent);
+        const subTags = Object.values(children[tag].children);
+        let collapseNode: any;
         itemNode.update = () => {
-          if (this.containerID != "zotero-tag-selector") {
-            ["not-in-items", "not-in-collection"].forEach(className => {
-              itemNode.classList.remove(className);
-            });
-            return;
-          } else {
-            const tagStart = this.key2tag(key);
-            if (!this.tagsIn.items.find(name => name.startsWith(tagStart))) {
-              this.state[key].select = false;
-              itemNode.classList.remove("selected");
-              if (!this.tagsIn.collection.find(name => name.startsWith(tagStart))) {
-                itemNode.classList.remove("not-in-items");
-                itemNode.classList.add("not-in-collection");
-              } else {
-                itemNode.classList.remove("not-in-collection");
-                itemNode.classList.add("not-in-items");
-              }
-            } else {
-              ["not-in-items", "not-in-collection"].forEach(className => {
-                itemNode.classList.remove(className);
-              });
-            }
+          // Every tag of the library can be added, so the popup has nothing to mark or hide.
+          if (this.onSelect) return;
+          const selected = Boolean(this.state[key].select);
+          // A selected tag stays available even when nothing matches, or its filter could not be removed.
+          const inItems = selected || this.tagsIn.items.has(key), inCollection = this.tagsIn.collection.has(key);
+          itemNode.classList.toggle("selected", selected);
+          itemNode.classList.toggle("not-in-items", !inItems && inCollection);
+          itemNode.classList.toggle("not-in-collection", !inItems && !inCollection);
+          if (collapseNode) {
+            const expandable = Zotero.Prefs.get("tagSelector.displayAllTags") || subTags.some(({ path }) =>
+              this.tagsIn.items.has(path) || this.tagsIn.collection.has(path) || this.state[path]?.select);
+            collapseNode.style.display = expandable ? "" : "none";
           }
         };
-        itemNode.update();
-        const displayAllTags = Zotero.Prefs.get("tagSelector.displayAllTags");
-        const subTags = Object.keys(children[tag].children);
-        if (displayAllTags && subTags.length ||
-        // AddTags
-        this.onSelect && subTags.length ||
-        // Not in Items
-        !displayAllTags && subTags.length && subTags.some(subTag => this.tagsIn.items.find(name => name.startsWith(this.key2tag(children[tag].children[subTag].id))))) {
+        if (subTags.length) {
           const tree = ztoolkit.UI.appendElement({
             tag: "div",
             classList: ["tree"],
@@ -1058,7 +1124,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
               paddingLeft: `${this.props.icon.size / 2 + this.props.icon.right}px`
             }
           }, parent);
-          const collapseNode = ztoolkit.UI.insertElementBefore({
+          collapseNode = ztoolkit.UI.insertElementBefore({
             tag: "div",
             classList: ["collapse"],
             styles: {
@@ -1087,7 +1153,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
                   treeEl._collapseTimers.push(id);
                 };
                 if (this.state[key].collapse) {
-                  tree.style.maxHeight = window.getComputedStyle(tree)!.height;
+                  tree.style.maxHeight = this.window.getComputedStyle(tree)!.height;
                   tree.style.transition = transition;
                   track(this.schedule(() => {
                     tree.style.maxHeight = "0px";
@@ -1099,7 +1165,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
                   tree.style.maxHeight = "";
                   this.render(...args);
                   track(this.schedule(() => {
-                    const height = window.getComputedStyle(tree)!.height;
+                    const height = this.window.getComputedStyle(tree)!.height;
                     tree.style.transition = transition;
                     tree.style.maxHeight = "0px";
                     this.schedule(() => {
@@ -1119,6 +1185,27 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
             this.render(...args);
           }
         }
+        itemNode.update();
+      }
+    }
+    /** Change tags in the database, then show the result; the notifications sent on the way are covered by the final init(). */
+    private async changeTags(change: () => Promise<void>) {
+      this.changing = true;
+      try {
+        await change();
+      } catch (error) {
+        this.window.alert(getErrorMessage(error));
+      } finally {
+        this.changing = false;
+      }
+      await this.init(true);
+    }
+    /** Keep a renamed tag and its subtags selected and expanded. */
+    private moveState(from: string, to: string) {
+      for (const path of Object.keys(this.state)) {
+        if (!spTagWithin(path, from, this.linkSymbol)) continue;
+        this.state[to + path.slice(from.length)] = this.state[path];
+        delete this.state[path];
       }
     }
     getSortedTags(children) {
@@ -1157,55 +1244,38 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
     }
     const tagsUI = new Tags(undefined, undefined, libraryView);
     addon.api.tagsUI = tagsUI;
-    let active = true;
-    const timers = new Set<number>();
-    const schedule = (callback, delay) => {
-      if (!active) {
-        return;
-      }
-      const timer = window.setTimeout(() => {
-        timers.delete(timer);
-        if (!active) {
-          return;
-        }
-        Promise.resolve().then(() => { if (active) return callback(); }).catch(error => {
-          ztoolkit.log("Failed to update nested tags", error);
-        });
-      }, delay);
-      timers.add(timer);
-      return timer;
+    tagsUI.schedule(() => tagsUI.init(), 1000);
+    return () => tagsUI.destroy();
+  }
+  /**
+   * The menu of a tag works on the tag selector of the pane, which has another current tag and possibly another library
+   * than the popup, or is missing in a Zotero 11 window that only shows a reader. While a menu opened in the popup runs,
+   * the pane hands out the popup's selector. The returned function ends this.
+   */
+  function lendTagSelector({ document, setTimeout, ZoteroPane: pane }: _ZoteroTypes.MainWindow, popup: Element, tagSelector) {
+    const menu = document.querySelector("#tag-menu");
+    let openedInPopup = false, own: PropertyDescriptor | undefined;
+    const handleOpen = (event: Event) => {
+      openedInPopup = popup.contains(event.target as Element);
     };
-    schedule(async () => {
-      await tagsUI.init();
-    }, 1000);
-    let updateTimer: number | undefined;
-    let pendingItems: Zotero.Item[] = [];
-    const updateTags = (items: Zotero.Item[], row: Zotero.CollectionTreeRow) => {
-      if (libraryView && !libraryView.getCollectionTreeRows().includes(row)) return items;
-      if (!active) return items;
-      pendingItems = items;
-      if (updateTimer !== undefined) return items;
-      updateTimer = schedule(() => {
-        updateTimer = undefined;
-        const latest = pendingItems;
-        pendingItems = [];
-        if (tagsUI.nestedTagsContainer?.style.display != "none") {
-          tagsUI.updateTagsIn(latest);
-          getElements<TagElement>(tagsUI.nestedTagsContainer?.querySelectorAll(".item") || []).forEach(e => e.update());
-        }
-      }, 0);
-      return items;
+    const giveBack = () => {
+      if (own) Object.defineProperty(pane, "tagSelector", own);
+      own = undefined;
     };
-    const removeUpdateTags = appendOwnedEntry(addon.data.patch.getItems!.data, updateTags);
+    const lend = () => {
+      if (!openedInPopup || own) return;
+      const lent = { value: tagSelector, configurable: true, enumerable: true, writable: true };
+      // The pane of Zotero 10 has no such property until its tag selector is shown.
+      own = Object.getOwnPropertyDescriptor(pane, "tagSelector") ?? { ...lent, value: undefined };
+      Object.defineProperty(pane, "tagSelector", lent);
+      setTimeout(giveBack);
+    };
+    document.addEventListener("contextmenu", handleOpen, true);
+    menu?.addEventListener("command", lend, true);
     return () => {
-      active = false;
-      pendingItems = [];
-      removeUpdateTags();
-      for (const timer of timers) {
-        window.clearTimeout(timer);
-      }
-      timers.clear();
-      tagsUI.destroy();
+      giveBack();
+      document.removeEventListener("contextmenu", handleOpen, true);
+      menu?.removeEventListener("command", lend, true);
     };
   }
   export class AddTags {
@@ -1214,13 +1284,16 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
     declare unregisterShortcut: () => void;
     declare popupTagSelector: any;
     declare popupTagsUI: InstanceType<typeof Tags> | undefined;
+    /** The window that shows the popup. */
+    declare popupWindow: _ZoteroTypes.MainWindow | undefined;
+    declare returnTagSelector: (() => void) | undefined;
 
     constructor() {
       this.active = true;
       this.popupGeneration = 0;
       addon.api.addTagsUI = this;
-      this.unregisterShortcut = registerShortcut("addTags.shortcut", () => {
-        this.show();
+      this.unregisterShortcut = registerShortcut("addTags.shortcut", event => {
+        this.show(event.view.browsingContext.topChromeWindow);
       });
     }
     destroy() {
@@ -1235,19 +1308,39 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
         delete addon.api.addTagsUI;
       }
     }
-    async show() {
+    /** Tag what is selected or open in the window where the shortcut was pressed. */
+    async show(win = Zotero.getMainWindow()) {
       if (!this.active) {
         return;
       }
       const generation = ++this.popupGeneration;
       const id = "AddTags-zotero-tag-selector-container";
       this.closePopup();
+      const { addTo, targetItems } = await this.getTargets(win);
+      if (!this.active || generation !== this.popupGeneration) {
+        return;
+      }
+      if (!targetItems.length) {
+        win.alert(getString("ui-tag-no-target"));
+        return;
+      }
+      if (targetItems.some(item => !item.isEditable())) {
+        win.alert(getString("ui-tag-target-read-only"));
+        return;
+      }
+      // Zotero 10 draws a tag selector only in its main window, which shows the popup for a separate reader window too.
+      const owner = win.TagSelectorContainer ? win : Zotero.getMainWindow();
+      const { document } = owner;
+      this.popupWindow = owner;
+      let tagSelector!: _ZoteroTypes.RefolioTagSelector;
       const tagsContainer = ztoolkit.UI.appendElement({
         tag: "div",
         namespace: "html",
         id,
         styles: {
           display: "flex",
+          // Its controls need the tag selector, which is still being created.
+          visibility: "hidden",
           left: `${document.documentElement.scrollWidth / 2 - 200}px`,
           top: `${document.documentElement.scrollHeight / 2 - 200}px`,
           width: "400px",
@@ -1433,19 +1526,24 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
                   const filterInputs = [...tagsContainer.querySelectorAll(".tag-selector-filter-container input")];
                   const inputTag = filterInputs.map(i => i.value).filter(Boolean)[0];
                   if (!inputTag) {
-                    window.alert(getString("ui-select-or-enter-tag"));
+                    owner.alert(getString("ui-select-or-enter-tag"));
                     return;
-                  } else if (window.confirm(getString("ui-add-tag-confirm", { args: { tag: inputTag } }))) {
+                  } else if (owner.confirm(getString("ui-add-tag-confirm", { args: { tag: inputTag } }))) {
                     selecedTags = new Set([inputTag]);
                   } else {
                     return;
                   }
                 }
-                for (const targetItem of targetItems) {
-                  for (const tag of selecedTags) {
-                    targetItem.addTag(tag);
+                try {
+                  for (const targetItem of targetItems) {
+                    for (const tag of selecedTags) {
+                      targetItem.addTag(tag);
+                    }
+                    await targetItem.saveTx();
                   }
-                  await targetItem.saveTx();
+                } catch (error) {
+                  owner.alert(getErrorMessage(error));
+                  return;
                 }
                 this.closePopup(tagsContainer);
               }
@@ -1466,58 +1564,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
           }]
         }]
       }, document.documentElement);
-      tagsContainer.addEventListener("mousedown", () => {
-        const selector = ZoteroPane.libraryView?.tagSelector ?? ZoteroPane.tagSelector;
-        if (selector) selector.contextTag = tagSelector.contextTag;
-      });
-      let addTo = "Item";
-      let targetItems: Zotero.Item[] = [];
-      if (Zotero_Tabs.selectedIsLibrary ?? Zotero_Tabs.selectedID === "zotero-pane") {
-        const selectedItems = ZoteroPane.getSelectedItems();
-        if (selectedItems?.length > 0) {
-          addTo = "Item";
-          for (const item of selectedItems) {
-            targetItems.push(item);
-          }
-        }
-      } else {
-        const reader = Zotero.Reader.getByTabID(Zotero_Tabs.selectedID);
-        const frame = document.activeElement as HTMLIFrameElement | null;
-        const src = frame?.src || "";
-        const editor = src.includes("editor") && Zotero.Notes._editorInstances.find(instance => instance._iframeWindow === frame?.contentWindow);
-        if (editor) {
-          addTo = "Note";
-          targetItems = [editor._item];
-        } else if (!reader) {
-          this.closePopup(tagsContainer);
-          return;
-        } else if (src.includes("reader")) {
-          const annoArr = await getSelectedReaderAnnotations(reader._internalReader._primaryView);
-          if (annoArr.length > 0) {
-            addTo = "Annotation";
-            for (const anno of annoArr) {
-              ztoolkit.log(anno);
-              // The annotation is selected in the open reader, so its item exists.
-              targetItems.push(Zotero.Items.getByLibraryAndKey(anno.libraryID || reader._item.libraryID, anno.id) as Zotero.Item);
-            }
-          } else {
-            addTo = "Attachment";
-            targetItems = [reader._item];
-          }
-        } else if (src.includes("editor")) {
-          addTo = "Attachment";
-          targetItems = [reader._item];
-        } else {
-          addTo = "Item";
-          // A standalone attachment has no parent item, so its tags go on the attachment itself.
-          targetItems = [reader._item.parentItem ?? reader._item];
-        }
-      }
-      if (!this.active || generation !== this.popupGeneration) {
-        tagsContainer.remove();
-        return;
-      }
-      const libraryID = targetItems[0]?.libraryID ?? Zotero.Libraries.userLibraryID;
+      const libraryID = targetItems[0].libraryID;
       const tree = ZoteroPane.libraryView?.collectionsView ?? ZoteroPane.libraryViews?.find(view => view.loaded)?.collectionsView ?? ZoteroPane.collectionsView;
       const libraryRows = () => {
         const row = tree && tree.getRowIndexByID("L" + libraryID);
@@ -1528,7 +1575,8 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
       this.addDragEvent(tagsContainer);
       const onSelect = async () => {
         const state = await tagSelector.getTagsAndScope();
-        state.tags = state.tags.filter(i => !i.tag.startsWith("#"));
+        // The nested tags below list these.
+        if (isEnabel("tags")) state.tags = state.tags.filter(i => !i.tag.startsWith("#"));
         tagSelector.setState(state);
         const tagsNumNode = tagsContainer.querySelector(".info .tags-num");
         const selectedTagsNode = tagsContainer.querySelector("#selected-tags");
@@ -1540,24 +1588,32 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
           selectedTagsNode.value = "";
         }
       };
-      const tagSelector = await Zotero.TagSelector.init(tagsContainer.querySelector("#AddTags-zotero-tag-selector"), {
-        container: id,
-        onSelection: async data => {
-          await onSelect();
-        }
-      });
+      const selectorNode = tagsContainer.querySelector("#AddTags-zotero-tag-selector");
+      try {
+        // Zotero 11 has one selector class per window and takes the element; Zotero 10 takes its id.
+        tagSelector = owner.TagSelectorContainer
+          ? await owner.TagSelectorContainer.init(selectorNode, { container: tagsContainer, onSelection: onSelect })
+          : await Zotero.TagSelector.init(selectorNode, { container: id, onSelection: onSelect });
+      } catch (error) {
+        tagsContainer.remove();
+        throw error;
+      }
       if (!this.active || generation !== this.popupGeneration) {
-        tagSelector.destroy?.();
+        tagSelector.uninit();
         tagsContainer.remove();
         return;
       }
       this.popupTagSelector = tagSelector;
-      window.tagSelector = tagSelector;
-      tagSelector.onItemViewChanged({
+      this.returnTagSelector = lendTagSelector(owner, tagsContainer, tagSelector);
+      owner.tagSelector = tagSelector;
+      await tagSelector.onItemViewChanged({
         libraryID,
         collectionTreeRows: libraryRows()
       });
-      onSelect();
+      await onSelect();
+      if (!this.active || generation !== this.popupGeneration) {
+        return;
+      }
       if (isEnabel("tags")) {
         const tagsUI = new Tags("AddTags-zotero-tag-selector", textTag => {
           if (tagSelector.selectedTags.has(textTag)) {
@@ -1566,17 +1622,17 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
             tagSelector.selectedTags.add(textTag);
           }
           onSelect();
-        });
+        }, undefined, libraryID, owner);
         this.popupTagsUI = tagsUI;
         await tagsUI.init();
         if (!this.active || generation !== this.popupGeneration) {
-          tagsUI.destroy();
-          tagsContainer.remove();
           return;
         }
       }
       tagsContainer.querySelector(".tag-selector").style["border-top"] = "none";
       tagsContainer.querySelector(".tag-selector-actions")?.remove();
+      tagsContainer.style.visibility = "";
+      if (owner !== win) owner.focus();
       tagsContainer.focus();
       const inputNodes = [...tagsContainer.querySelectorAll(".tag-selector-filter-container input")];
       inputNodes.forEach(inputNode => {
@@ -1588,18 +1644,44 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
           }
         });
       });
-      inputNodes[1].focus();
+      // The second search box belongs to the nested tags, which cover the native list.
+      (inputNodes[1] ?? inputNodes[0])?.focus();
       return tagSelector;
+    }
+    /** The items that get the tags, and the kind of item to name in the popup. */
+    async getTargets({ document, Zotero_Tabs, ZoteroPane }: _ZoteroTypes.MainWindow): Promise<{ addTo: string; targetItems: Zotero.Item[] }> {
+      if (Zotero_Tabs && (Zotero_Tabs.selectedIsLibrary ?? Zotero_Tabs.selectedID === "zotero-pane")) {
+        return { addTo: "Item", targetItems: ZoteroPane.getSelectedItems() };
+      }
+      const reader = getWindowReader(document.defaultView);
+      const frame = document.activeElement as HTMLIFrameElement | null;
+      const src = frame?.src || "";
+      const editor = src.includes("editor") && Zotero.Notes._editorInstances.find(instance => instance._iframeWindow === frame?.contentWindow);
+      if (editor) return { addTo: "Note", targetItems: [editor._item] };
+      if (!reader) return { addTo: "Item", targetItems: [] };
+      if (src.includes("reader")) {
+        const annoArr = await getSelectedReaderAnnotations(reader._internalReader._primaryView);
+        if (annoArr.length > 0) {
+          // The annotations are selected in the open reader, so their items exist.
+          return { addTo: "Annotation", targetItems: annoArr.map(anno => Zotero.Items.getByLibraryAndKey(anno.libraryID || reader._item.libraryID, anno.id) as Zotero.Item) };
+        }
+      }
+      if (src.includes("reader") || src.includes("editor")) return { addTo: "Attachment", targetItems: [reader._item] };
+      // A standalone attachment has no parent item, so its tags go on the attachment itself.
+      return { addTo: "Item", targetItems: [reader._item.parentItem ?? reader._item] };
     }
     closePopup(container?) {
       this.popupTagsUI?.destroy();
       this.popupTagsUI = undefined;
-      this.popupTagSelector?.destroy?.();
-      if (window.tagSelector === this.popupTagSelector) {
-        delete window.tagSelector;
+      this.returnTagSelector?.();
+      this.returnTagSelector = undefined;
+      this.popupTagSelector?.uninit();
+      if (this.popupWindow?.tagSelector === this.popupTagSelector) {
+        delete this.popupWindow?.tagSelector;
       }
       this.popupTagSelector = undefined;
-      (container ?? document.querySelector("#AddTags-zotero-tag-selector-container"))?.remove();
+      (container ?? this.popupWindow?.document.querySelector("#AddTags-zotero-tag-selector-container"))?.remove();
+      this.popupWindow = undefined;
     }
     /**
      * Ctrl + 拖拽
@@ -1615,7 +1697,7 @@ import { getSelectedReaderAnnotations } from "../../utils/reader.ts";
         if (!event.ctrlKey && !event.metaKey) {
           return;
         }
-        if (event.target instanceof window.HTMLInputElement || event.target instanceof window.HTMLTextAreaElement || event.target.classList.contains("tag")) {
+        if (["input", "textarea"].includes(event.target.localName) || event.target.classList.contains("tag")) {
           return;
         }
         posX = node.offsetLeft - event.clientX;

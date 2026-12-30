@@ -76,8 +76,10 @@ test('collection, search and duplicate counts come from the row itself', async (
 
 test('a burst of library changes resets the counts at once and then at most once more per interval', async () => {
   const pending = new Map<number, () => void>(); let id = 0, resets = 0;
-  const ctx = await load({ window: { setTimeout: (fn: () => void) => { pending.set(++id, fn); return id; }, clearTimeout: (key: number) => pending.delete(key) } });
-  const invalidator = ctx.createCountInvalidator(() => resets++, 1000);
+  // The timers belong to the window of the counts. The active window may be another one, which the user can close first.
+  const owner = { setTimeout: (fn: () => void) => { pending.set(++id, fn); return id; }, clearTimeout: (key: number) => pending.delete(key) };
+  const ctx = await load({ window: { setTimeout: assert.fail, clearTimeout: assert.fail } });
+  const invalidator = ctx.createCountInvalidator(() => resets++, 1000, owner);
   invalidator.notify();
   assert.equal(resets, 1);
   for (let i = 0; i < 50; i++) invalidator.notify();
@@ -92,4 +94,22 @@ test('a burst of library changes resets the counts at once and then at most once
   assert.equal(resets, 3);
   invalidator.cancel();
   assert.equal(pending.size, 0);
+});
+
+test('counts are read again after every change that can alter one', async () => {
+  const observers = new Map<string, () => void>(); let types: string[] = [], notify = () => {}, redraws = 0, released = 0;
+  const addon = { data: { cache: {} as Record<string, number> } };
+  const ctx: vm.Context = await load({ addon, window: { setTimeout: assert.fail, clearTimeout: assert.fail }, config: { addonRef: 'stylepersonal' }, createCollectionItemCountClassNames: () => ({}),
+    waitForCollectionsViewReady: async () => {}, installIdempotentRenderItemPatch: () => () => { released++; },
+    registerNotify: (names: string[], callback: () => void) => { types = names; notify = callback; return () => { released++; }; },
+    Zotero: { Prefs: { registerObserver: (key: string, callback: () => void) => { observers.set(key, callback); return key; }, unregisterObserver: (key: string) => observers.delete(key) } } });
+  vm.runInNewContext(await script(new URL('../src/upstream/features/collections/collectionTree.ts', import.meta.url)), ctx);
+  const watch = () => ctx.collectionItemCount({ tree: { invalidate: () => { redraws++; } } }, { setTimeout: () => 0, clearTimeout() {} });
+  let stop = await watch();
+  // A saved search finds other items after its conditions change, and moving a subcollection changes a recursive count.
+  assert.deepEqual([...types].sort(), ['collection', 'collection-item', 'item', 'search', 'trash']);
+  addon.data.cache = { shown: 3 }; notify(); assert.deepEqual(Object.keys(addon.data.cache), []); assert.equal(redraws, 1);
+  stop(); stop = await watch();
+  addon.data.cache = { shown: 3 }; observers.get('recursiveCollections')!(); assert.deepEqual(Object.keys(addon.data.cache), []); assert.equal(redraws, 2);
+  stop(); assert.equal(observers.size, 0); assert.equal(released, 4);
 });

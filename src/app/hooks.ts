@@ -125,8 +125,9 @@ export async function onPrefsEvent(type, data) {
 }
 export async function onCollectionSelect(tags = addon.api.tagsUI) {
   if (!tags) return;
-  tags.collectionItems = undefined;
-  if (tags.nestedTagsContainer?.style.display !== "none") await tags.init(true);
+  const panel = tags.nestedTagsContainer;
+  // The user may have switched to the native tag list, but not once Zotero has redrawn the selector without the panel.
+  if (panel?.style.display !== "none" || !panel.isConnected) await tags.init(true);
 }
 export function reportFeatureFailure(failure) {
   (addon.api.featureFailures ??= []).push({ feature: failure.featureID, phase: failure.phase, message: String(failure.error) });

@@ -395,59 +395,42 @@ test('note storage never creates a second note for a key, even when its index mi
 
 async function tagsFixture() {
   const clock = timers();
-  const ctx = await load({ window: clock, addon: { api: {} }, getString: testGetString, ztoolkit: { log: assert.fail }, getElements: () => [] }, 'upstream/features/tags/tags.ts');
+  const ctx = await load({ window: clock, addon: { api: {} }, ZoteroPane: {}, getPref: () => '#', getString: testGetString, ztoolkit: { log: assert.fail }, getElements: () => [] }, 'upstream/features/tags/tags.ts');
   ctx.Tags.prototype.prepare = () => {};
   return { tags: new ctx.Tags(), clock };
 }
 
-test('nested tags share the item filter, use Zotero 10 search scopes and release pending work', async () => {
-  const filters: ItemFilter[] = [], listeners = new Set(), searches: Array<{ libraryID?: number }> = [];
-  const scope = {}, scopeReady = deferred(), searchReady = deferred();
-  let removedStyles = 0, searchCalls = 0;
-  const hook = () => {};
-  const ctx = await load({ window: timers(), getString: testGetString, document: { documentElement: { appendChild() {} } },
-    ColorRNA_default: class { rgb() { return [1, 2, 3]; } },
-    addon: { api: {}, hooks: { onCollectionSelect: hook }, data: { patch: { getItems: { data: filters } } } },
+test('nested tags filter only the listed rows, share one update per burst and release every hook', async () => {
+  const clock = Object.assign(timers(), { document: { documentElement: { appendChild() {} } } }), filters: ItemFilter[] = [], listeners = new Set(), observers = new Set<string>(), updates: number[] = [];
+  let removedStyles = 0, notifier = 0;
+  const item = (id: number, tag: string) => ({ id, getTags: () => [{ tag }], isPDFAttachment: () => false });
+  const items = [item(1, '#A/x'), item(2, '#B')], row = { id: 'C1' }, other = { id: 'C2' };
+  const itemsView = { collectionTreeRows: [row] };
+  const ctx = await load({ window: clock, getString: testGetString, getPref: () => '#',
+    ColorRNA_default: class { rgb() { return [1, 2, 3]; } }, getElements: () => [],
+    addon: { api: {}, hooks: { onCollectionSelect() {} }, data: { alive: true, patch: { getItems: { data: filters } } } },
+    ZoteroPane: { itemsView, tagSelector: {} }, spTagWithin: (path, parent, separator) => path === parent || path.startsWith(parent + separator),
+    registerNotify: () => { notifier++; return () => notifier--; },
     requireCollectionsView: () => ({ onSelect: { addListener: fn => listeners.add(fn), removeListener: fn => listeners.delete(fn) } }),
     ztoolkit: { UI: { createElement: () => ({ remove: () => removedStyles++ }) }, log: assert.fail },
-    Zotero: { Prefs: { get: () => false }, Search: class {
-      constructor(options) { searches.push(options); }
-      addCondition() {}
-      setScope(value, children) { assert.equal(value, scope); assert.equal(children, true); }
-      search() { searchCalls++; return searchReady.promise; }
-    } } }, 'upstream/utils/ownedResource.ts', 'upstream/features/tags/tags.ts');
-  const tags = new ctx.Tags();
-  tags.getTagPrefixes = () => ['#A'];
-  assert.equal(filters.length, 1); assert.equal(listeners.size, 1);
-  const items = [{ id: 1 }, { id: 2 }];
-  const row = { ref: { libraryID: 7 }, isFeeds: () => false, isTrash: () => false, getSearchObject: () => scopeReady.promise };
-  const result = filters[0](items, row);
-  scopeReady.resolve(scope); searchReady.resolve([2]);
-  assert.deepEqual(await result, [items[1]]); assert.equal(searches[0].libraryID, 7);
-  assert.equal(tags.collectionItems, items);
-  const lateScope = deferred(); row.getSearchObject = () => lateScope.promise;
-  const late = filters[0](items, row);
-  tags.destroy(); lateScope.resolve(scope);
-  assert.equal(await late, items); assert.equal(searchCalls, 1);
-  assert.equal(filters.length, 0); assert.equal(listeners.size, 0); assert.equal(removedStyles, 1);
-});
-
-test('tag update bursts share one task, use the latest items and release the initial timer', async () => {
-  const clock = timers(), filters: ItemFilter[] = [], updates: unknown[] = [];
-  const ctx = await load({ window: clock, getString: testGetString, Zotero: { Promise: { delay: async () => {} } },
-    ZoteroPane: { tagSelector: {} }, addon: { api: {}, data: { alive: true, patch: { getItems: { data: filters } } } },
-    getElements: () => [], ztoolkit: { log: assert.fail } }, 'upstream/utils/ownedResource.ts', 'upstream/features/tags/tags.ts');
-  ctx.Tags.prototype.prepare = () => {};
-  ctx.Tags.prototype.updateTagsIn = items => updates.push(items);
-  const stop = await ctx.initTags({ aborted: false });
+    Zotero: { Promise: { delay: async () => {} }, Prefs: { get: () => false, registerObserver: key => { observers.add(key); return key; }, unregisterObserver: key => observers.delete(key) } }
+  }, 'upstream/utils/ownedResource.ts', 'upstream/features/collections/collectionItemCountData.ts', 'upstream/features/tags/tags.ts');
+  const { updateTagsIn } = ctx.Tags.prototype;
+  ctx.Tags.prototype.updateTagsIn = function () { updateTagsIn.call(this); updates.push([...this.rowItems.values()][0].all.length); };
+  const stop = await ctx.initTags({ aborted: false }); const tags = ctx.addon.api.tagsUI;
+  assert.deepEqual([filters.length, listeners.size, notifier, clock.pending.size], [1, 1, 1, 1]);
+  assert.equal(filters[0](items, other), items, 'a row shown in another list is left alone');
   assert.equal(clock.pending.size, 1);
-  for (let i = 0; i < 100; i++) filters[0]([{ id: i }]);
+  for (let i = 0; i < 100; i++) filters[0]([], row);
+  assert.equal(filters[0](items, row), items);
   assert.equal(clock.pending.size, 2);
   await clock.fire([...clock.pending.keys()].at(-1)!);
-  assert.deepEqual(updates, [[{ id: 99 }]]);
-  filters[0]([]); await clock.fire([...clock.pending.keys()].at(-1)!);
-  assert.deepEqual(updates.at(-1), []);
-  stop(); assert.equal(clock.pending.size, 0); assert.equal(filters.length, 0);
+  assert.deepEqual(updates, [2]);
+  tags.state.A = { select: true };
+  assert.deepEqual(Array.from(filters[0](items, row) as object[]), [items[0]]);
+  stop();
+  assert.equal(clock.pending.size, 0);
+  assert.deepEqual([filters.length, listeners.size, notifier, observers.size, removedStyles], [0, 0, 0, 0, 1]);
 });
 
 test('tag refresh and teardown cancel all owned timers, including callbacks already dequeued', async () => {
@@ -462,16 +445,15 @@ test('tag refresh and teardown cancel all owned timers, including callbacks alre
 });
 
 test('late tag initialization cannot overwrite a newer selection and cached tag sets reuse counts', async () => {
-  const { tags } = await tagsFixture(); const a = deferred<Array<[string, number]>>(), b = deferred<Array<[string, number]>>(); let calls = 0;
+  const { tags } = await tagsFixture(); const a = deferred<Array<[string, number[]]>>(), b = deferred<Array<[string, number[]]>>(); let calls = 0;
   tags.container = { children: [] }; tags.getPlainTags = () => (++calls === 1 ? a.promise : b.promise);
   const rendered: unknown[] = []; tags.refresh = async () => rendered.push([...tags.plainTags]);
   const older = tags.init(true), newer = tags.init(true);
-  b.resolve([['#new', 1]]); await newer; a.resolve([['#old', 1]]); await older;
-  assert.deepEqual(rendered, [[['#new', 1]]]);
+  b.resolve([['#new', [1]]]); await newer; a.resolve([['#old', [1]]]); await older;
+  assert.deepEqual(rendered, [[['#new', [1]]]]);
   let reads = 0;
   const items = [1, 2].map(id => ({ id, getTags: () => { reads++; return [{ tag: '#tag' }]; }, isPDFAttachment: () => false }));
-  tags.collectionItems = items;
-  tags.updateTagsIn(items); tags.updateTagsIn([...items].reverse());
+  for (const all of [items, [...items].reverse()]) { tags.rowItems.set('C1', { all, shown: all }); tags.updateTagsIn(); }
   assert.equal(reads, 2); assert.equal(tags.tagsIns.size, 1);
 });
 

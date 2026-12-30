@@ -30,7 +30,6 @@ declare global {
       collectionTreeRows: Zotero.CollectionTreeRow[];
       contextTag: { tag: string };
       searchBoxRef: { current: { value: string; focus(): void; handleClear(): void } };
-      destroy(): void;
       uninit(): void;
       onItemViewChanged(data: unknown): Promise<void>;
       setState(state: Record<string, unknown>): void;

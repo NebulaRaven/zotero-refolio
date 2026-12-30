@@ -107,6 +107,7 @@ To build a tree offline, open **Manual relationships** and select or create an a
 ## Library organization
 
 - Use tags such as `#Network science/Small worlds` and `#Network science/Web` to group papers under Network science in **Nested tags**.
+- To tag the selected items, press `Ctrl + Alt + G`. You can change the shortcut in Refolio settings.
 - Under **View → Columns**, enable **Rating** and **Status**. Click a star to rate a paper. To create a status, click the status cell, choose **New**, enter “Reading” and specify a color. Refolio creates the colored tag `/Reading`.
 - Choose the columns you want, then right-click a column header and select **View Group → Add View** to save the layout.
 

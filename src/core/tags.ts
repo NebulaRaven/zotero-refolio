@@ -19,12 +19,22 @@ export function spRenamePlan(tags: Iterable<string>, oldName: string, newName: s
   return plan;
 }
 
-export async function spRenameTags(zotero: { Libraries: TagHost["Libraries"]; Tags: Pick<TagHost["Tags"], "getAll" | "rename"> }, libraryID: number, oldName: string, newName: string, separator = "/") {
+type TagLibraries = { Libraries: TagHost["Libraries"]; Tags: Pick<TagHost["Tags"], "getAll"> };
+/** Throws when the library is read-only. */
+export function spRequireEditableLibrary(zotero: Pick<TagLibraries, "Libraries">, libraryID: number) {
   const library = zotero.Libraries.get(libraryID);
   if (!library || !library.editable) throw new Error("ui-error-library-read-only");
+}
+
+/** What renaming does in one library; throws when the library cannot take it. */
+export async function spLibraryRenamePlan(zotero: TagLibraries, libraryID: number, oldName: string, newName: string, separator = "/") {
+  spRequireEditableLibrary(zotero, libraryID);
+  return spRenamePlan((await zotero.Tags.getAll(libraryID)).map(tag => tag.tag), oldName, newName, separator);
+}
+
+export async function spRenameTags(zotero: { Libraries: TagHost["Libraries"]; Tags: Pick<TagHost["Tags"], "getAll" | "rename"> }, libraryID: number, oldName: string, newName: string, separator = "/") {
   // Zotero.Tags.rename owns its transaction. An outer executeTransaction deadlocks.
-  const tags = (await zotero.Tags.getAll(libraryID)).map(tag => tag.tag);
-  const plan = spRenamePlan(tags, oldName, newName, separator);
+  const plan = await spLibraryRenamePlan(zotero, libraryID, oldName, newName, separator);
   const completed: typeof plan = [];
   try {
     for (const step of plan) {
@@ -44,8 +54,7 @@ export async function spRenameTags(zotero: { Libraries: TagHost["Libraries"]; Ta
 }
 
 export async function spRemoveTags(zotero: { Libraries: TagHost["Libraries"]; Tags: Pick<TagHost["Tags"], "getAll" | "getID" | "removeFromLibrary"> }, libraryID: number, parent: string, separator = "/") {
-  const library = zotero.Libraries.get(libraryID);
-  if (!library || !library.editable) throw new Error("ui-error-library-read-only");
+  spRequireEditableLibrary(zotero, libraryID);
   const ids = (await zotero.Tags.getAll(libraryID))
     .filter(tag => spTagWithin(tag.tag, parent, separator))
     .map(tag => zotero.Tags.getID(tag.tag)).filter((id): id is number => typeof id === "number" && Number.isInteger(id));

@@ -498,20 +498,20 @@ toolbarbutton[data-pane="stylepersonal-TLDR"] {
 }
 
 /* favorite */
-#favorite-collections .item:hover {
+/* In Zotero 11 these ids end with the id of the library tab */
+:is(#favorite-collections, [id^="favorite-collections-"]) .item:hover {
   background-color: var(--fill-quarternary);
 }
 
-#favorite-collections[collapsed="true"] {
+:is(#favorite-collections, [id^="favorite-collections-"])[collapsed="true"] {
   visibility: collapse;
 }
 
-[zoteroUIDensity="comfortable"] splitter#favorite-splitter[state="collapsed"] {
-  --draggable-size: 0px;
-}
-
-#favorite-splitter
-  + #zotero-collections-tree-container
+:is(#favorite-splitter, [id^="favorite-splitter-"])
+  + :is(
+    #zotero-collections-tree-container,
+    [id^="zotero-collections-tree-container-"]
+  )
   .virtualized-table-body {
   padding: 8px;
 }
