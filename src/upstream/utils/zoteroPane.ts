@@ -103,6 +103,29 @@
     }
     return itemsView;
   }
+  /** Every items list in use: one per window in Zotero 10, one per open library tab in Zotero 11. */
+  export function getItemsViews() {
+    const views = new Set<_ZoteroTypes.ItemTree>();
+    for (const win of Zotero.getMainWindows()) {
+      const pane = win.ZoteroPane;
+      if (pane?.libraryViews) {
+        for (const view of pane.libraryViews) if (view.loaded && view.itemsView) views.add(view.itemsView);
+      } else if (pane?.itemsView) views.add(pane.itemsView);
+    }
+    return [...views].filter(view => !view._uninitialized);
+  }
+  /** Refresh every items list in use after something shown by several rows has changed, such as a setting or a tag color. */
+  export async function refreshItemsViews() {
+    await Promise.all(getItemsViews().map(view => view.refreshAndMaintainSelection()));
+  }
+  /** Draw an item's row again after data that Zotero does not track for the row has changed. */
+  export function redrawItemRow(itemID: number) {
+    for (const view of getItemsViews()) {
+      view.invalidateRowCache([itemID]);
+      const index = view.getRowIndexByID(itemID);
+      if (index !== false) view.tree?.invalidateRow(index);
+    }
+  }
   export function requireCollectionsView() {
     const collectionsView = ZoteroPane.collectionsView;
     if (!collectionsView) {

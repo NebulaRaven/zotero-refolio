@@ -544,6 +544,7 @@ async function panel(f: Awaited<ReturnType<typeof fixture>>) {
   const win: any = new dom.Element('window'); win.document = dom.document; dom.document.defaultView = win;
   dom.Element.prototype['scrollIntoView'] = () => {};
   vm.runInNewContext(await script(new URL('app/journalHistory.ts', root)), f.ctx);
+  vm.runInNewContext(await script(new URL('upstream/utils/zoteroPane.ts', root)), f.ctx);
   vm.runInNewContext(await script(new URL('app/manualRanks.ts', root)), f.ctx);
   const stop = f.ctx.spRenderManualRanks(dom.document, parent, status);
   const input = label => parent.querySelectorAll('input').find(node => node.getAttribute('aria-label') === label)!;
@@ -573,6 +574,24 @@ test('journal settings save query-only records, fetch them immediately and show 
   await ui.click('Refresh journal ratings');
   assert.match(ui.status.textContent, /Save the query name/); assert.equal(f.calls.length, 2);
   ui.stop(); assert.equal(f.ctx.addon.api.openManualJournal, undefined);
+});
+
+test('the settings open the chosen journal once', async () => {
+  const f = await fixture();
+  f.ctx.Zotero.Utilities = { Internal: { openPreferences() {} } };
+  const open = await panel(f);
+  f.ctx.spOpenSettings('Sleep');
+  assert.equal(open.input('Journal name').value, 'Sleep');
+  open.stop();
+  const reopened = await panel(f);
+  assert.equal(reopened.input('Journal name').value, '');
+  reopened.stop();
+  f.ctx.spOpenSettings('Nature');
+  const opened = await panel(f);
+  assert.equal(opened.input('Journal name').value, 'Nature');
+  opened.stop();
+  const later = await panel(f);
+  assert.equal(later.input('Journal name').value, '');
 });
 
 test('history changes require the journal name to match the loaded journal', async () => {

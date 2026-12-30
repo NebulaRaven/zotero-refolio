@@ -36,6 +36,6 @@ export interface AddonAPI {
   tagsUI?: InstanceType<typeof Tags>;
   addTagsUI?: AddTags;
   itemTreeReady?: Promise<unknown>;
-  renderCell?: (item: Zotero.Item, key: string) => HTMLElement;
+  renderCell?: (item: Zotero.Item, key: string, doc: Document) => HTMLElement;
   tabManager?: { getTabGroups(): Promise<TabGroup[]>; setTabGroups(groups: TabGroup[]): Promise<void> };
 }

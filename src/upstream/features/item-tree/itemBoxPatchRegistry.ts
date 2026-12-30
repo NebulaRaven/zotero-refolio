@@ -13,22 +13,23 @@
       this.cleanups.set(itemBox, cleanup);
     }
     pruneDisconnected() {
-      for (const [itemBox, cleanup] of this.cleanups) {
+      for (const itemBox of this.cleanups.keys()) {
         let connected = false;
         try {
           connected = itemBox.isConnected;
         } catch {}
         if (!connected) {
-          this.release(itemBox, cleanup);
+          this.release(itemBox);
         }
       }
     }
     clear() {
-      for (const [itemBox, cleanup] of this.cleanups) {
-        this.release(itemBox, cleanup);
+      for (const itemBox of this.cleanups.keys()) {
+        this.release(itemBox);
       }
     }
-    release(itemBox, cleanup) {
+    release(itemBox) {
+      const cleanup = this.cleanups.get(itemBox);
       if (!this.cleanups.delete(itemBox)) {
         return;
       }

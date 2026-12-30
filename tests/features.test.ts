@@ -186,7 +186,7 @@ test('actual journal columns render manual values while still fetching missing a
   const ctx: vm.Context = { getPref: key => prefs[key], getString: testGetString, spPublicationNames, spNormalizeJournalName, spJournalQuery, spManualRankRecord, spReadManualRanks, spEffectiveRanks,
     getPublicationTitle: () => 'Sleep', import_dayjs: { default: { extend() {}, locale() {} } }, import_relativeTime: {}, import_utc: {}, getDayjsLocale: () => 'en',
     Zotero: { locale: 'en', Prefs: { get: key => prefs[key.replace('stylepersonal.', '')] } }, config: { addonRef: 'stylepersonal' } };
-  for (const file of ['src/app/journalLookup.ts', 'src/app/manualRanks.ts', 'src/upstream/utils/easyscholar.ts', 'src/upstream/features/item-tree/itemTreeColumns.ts']) {
+  for (const file of ['src/app/journalLookup.ts', 'src/app/manualRanks.ts', 'src/upstream/utils/easyscholar.ts', 'src/upstream/features/item-tree/columnFieldPicker.ts', 'src/upstream/features/item-tree/itemTreeColumns.ts']) {
     vm.runInNewContext(await script(new URL('../'+file, import.meta.url)), ctx);
   }
   const columns = new Map(); let queued = 0, cache;
@@ -195,10 +195,11 @@ test('actual journal columns render manual values while still fetching missing a
     registerColumn: async (key, provider) => columns.set(key, provider) };
   await ctx.ItemTree.prototype.publicationTags.call(host);
   await ctx.ItemTree.prototype.IF.call(host);
-  assert.equal(columns.get('publicationTags')({}).data.ranks.pku, '北核');
+  const ranks = () => columns.get('publicationTags')({}).data && ctx.spGetJournalRanks(host.localStorage, 'Sleep');
+  assert.equal(ranks().pku, '北核');
   assert.equal(columns.get('IF')({}).data, '0'); assert.equal(queued, 2);
   cache = { sciif: '5', sci: 'Q2' };
-  assert.equal(columns.get('publicationTags')({}).data.ranks.sci, 'Q2');
+  assert.equal(ranks().sci, 'Q2');
   assert.equal(columns.get('IF')({}).data, '0'); assert.equal(queued, 2);
 });
 test('Garden fills both IF choices and the default sort, and renders numeric and manual quartiles identically', async () => {
@@ -213,7 +214,7 @@ test('Garden fills both IF choices and the default sort, and renders numeric and
     Zotero: { locale: 'en' }, config: { addonRef: 'stylepersonal' }, document: {},
     ColorRNA_default: class { constructor(color) { colors.push(color); } rgb() { return [0, 0, 0]; } HSL() { return [0, 0, 0]; } },
     ztoolkit: { UI: { createElement: (_doc, _tag, options) => labels.push(options.properties.innerText) } } };
-  for (const file of ['app/journalLookup.ts', 'app/manualRanks.ts', 'upstream/utils/garden.ts', 'upstream/features/item-tree/itemTreeColumns.ts']) {
+  for (const file of ['app/journalLookup.ts', 'app/manualRanks.ts', 'upstream/utils/garden.ts', 'upstream/features/item-tree/columnFieldPicker.ts', 'upstream/features/item-tree/itemTreeColumns.ts']) {
     vm.runInNewContext(await script(new URL('../src/' + file, import.meta.url)), ctx);
   }
   const columns = new Map(), cache = { IF: '2.8', '5YIF': '3.2', JCR: '1' };
@@ -247,7 +248,7 @@ test('the IF column shares the publication tag update gate, so each title has on
     getPublicationTitle: () => title, updatePublicationTags: async (_storage, journal, trigger) => { updates.push([journal, trigger]); },
     import_dayjs: { default: { extend() {}, locale() {} } }, import_relativeTime: {}, import_utc: {}, getDayjsLocale: () => 'en',
     Zotero: { locale: 'en', Prefs: { get: key => prefs[key.replace('stylepersonal.', '')] } }, config: { addonRef: 'stylepersonal' } };
-  for (const file of ['src/app/journalLookup.ts', 'src/app/manualRanks.ts', 'src/upstream/utils/easyscholar.ts', 'src/upstream/utils/keyedTaskGate.ts', 'src/upstream/features/item-tree/itemTreeColumns.ts']) {
+  for (const file of ['src/app/journalLookup.ts', 'src/app/manualRanks.ts', 'src/upstream/utils/easyscholar.ts', 'src/upstream/utils/keyedTaskGate.ts', 'src/upstream/features/item-tree/columnFieldPicker.ts', 'src/upstream/features/item-tree/itemTreeColumns.ts']) {
     vm.runInNewContext(await script(new URL('../'+file, import.meta.url)), ctx);
   }
   const columns = new Map(), timers: Array<() => Promise<void>> = [];

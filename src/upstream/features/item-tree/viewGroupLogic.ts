@@ -1,4 +1,4 @@
-interface ViewColumn { dataKey: string; hidden?: boolean; ordinal?: number; width?: number; [key: string]: unknown; }
+interface ViewColumn { dataKey: string; hidden?: boolean; ordinal?: number; width?: number; sortDirection?: number; [key: string]: unknown; }
   export function asRecord(value: unknown): Record<string, Partial<ViewColumn>> {
     if (value && typeof value === "object" && !Array.isArray(value)) {
       return value as Record<string, Partial<ViewColumn>>;
@@ -69,7 +69,8 @@ interface ViewColumn { dataKey: string; hidden?: boolean; ordinal?: number; widt
     const savedPrefs = asRecord(viewGroup.prefs);
     const savedKeys = asDataKeys(viewGroup.dataKeys);
     const currentKeys = currentColumns.map(column => column.dataKey);
-    const result = {};
+    const result: Record<string, Partial<ViewColumn>> = {};
+    let savedSortKey: string | undefined;
     for (const column of currentColumns) {
       const currentEntry = findCurrentColumn(sourcePrefs, column.dataKey);
       const storedKey = savedKeys.find(key => resolveViewGroupColumnKey(key, [column.dataKey]) === column.dataKey);
@@ -86,6 +87,9 @@ interface ViewColumn { dataKey: string; hidden?: boolean; ordinal?: number; widt
       if (entry.width === undefined && column.width !== undefined) {
         entry.width = column.width;
       }
+      if (savedEntry?.sortDirection) {
+        savedSortKey = column.dataKey;
+      }
       result[column.dataKey] = entry;
     }
     for (const [key, value] of Object.entries(sourcePrefs)) {
@@ -98,6 +102,14 @@ interface ViewColumn { dataKey: string; hidden?: boolean; ordinal?: number; widt
           ...value,
           dataKey: canonicalKey
         };
+      }
+    }
+    // Zotero draws a sort arrow on every column with a direction and sorts by the last one, so only one column may keep it:
+    // the one the view was saved with, or else the one the list is sorted by now.
+    const sortKey = savedSortKey ?? Object.keys(result).filter(key => result[key].sortDirection).at(-1);
+    for (const [key, entry] of Object.entries(result)) {
+      if (key !== sortKey) {
+        delete entry.sortDirection;
       }
     }
     return result;

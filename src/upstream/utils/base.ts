@@ -7,14 +7,14 @@ import { spMergeRanks, spValidJournalResponse } from "../../core/journals.ts";
 import { spGetJournalQuery,spGetAutomaticJournalRanks,spJournalPreferences,spJournalStorageOpen,spStoreJournalLookup } from "../../app/journalLookup.ts";
 import { registerNotify } from "../platform/zotero/notifier.ts";
 import { findAnnotationColorName } from "../features/annotations/annotationColorNames.ts";
+  /** Call this from the dialog's load callback, once its rows are in place. */
   export function adjustDialogLayout(dialog) {
-    dialog.window.addEventListener("load", () => {
-      const maxWidth = [...dialog.window.document.querySelectorAll("label")].map(e => Number(e.getBoundingClientRect().width)).sort((a, b) => b - a)[0];
-      ztoolkit.UI.appendElement({
-        tag: "style",
-        namespace: "html",
-        properties: {
-          innerHTML: `
+    const maxWidth = [...dialog.window.document.querySelectorAll("label")].map(e => Number(e.getBoundingClientRect().width)).sort((a, b) => b - a)[0];
+    ztoolkit.UI.appendElement({
+      tag: "style",
+      namespace: "html",
+      properties: {
+        innerHTML: `
         [type="range"] {
           -webkit-appearance: none;
           appearance: none;
@@ -83,38 +83,37 @@ import { findAnnotationColorName } from "../features/annotations/annotationColor
         }
 
         `
-        }
-      }, dialog.window.document.head);
-      dialog.window.document.querySelectorAll("select").forEach(e => {
-        e.parentElement?.parentElement?.setAttribute("style", `
+      }
+    }, dialog.window.document.head);
+    dialog.window.document.querySelectorAll("select").forEach(e => {
+      e.parentElement?.parentElement?.setAttribute("style", `
             width: 100%;
           `);
-      });
-      dialog.window.document.querySelectorAll("label").forEach(e => {
-        e.setAttribute("style", `width: ${maxWidth}px;text-align: right;`);
-        e.parentElement?.setAttribute("style", `
+    });
+    dialog.window.document.querySelectorAll("label").forEach(e => {
+      e.setAttribute("style", `width: ${maxWidth}px;text-align: right;`);
+      e.parentElement?.setAttribute("style", `
             width: calc(${maxWidth}px + 1em);
             display: flex;
             align-items: center;
             padding-right: 1em;
             justify-content: center;
           `);
-        e.parentElement?.parentElement?.setAttribute("style", `
+      e.parentElement?.parentElement?.setAttribute("style", `
             display: flex;
             align-items: center;
             justify-content: center;
           `);
-      });
-      dialog.window.document.querySelectorAll("input").forEach(e => {
-        e.setAttribute("style", "width: 100%;");
-        e.parentElement?.setAttribute("style", `
+    });
+    dialog.window.document.querySelectorAll("input").forEach(e => {
+      e.setAttribute("style", "width: 100%;");
+      e.parentElement?.setAttribute("style", `
                     display: flex;
                     align-items: center;
                     flex-grow: 1;
                     justify-content: center;
                   `);
-        e.parentElement?.parentElement?.setAttribute("style", "display: flex;");
-      });
+      e.parentElement?.parentElement?.setAttribute("style", "display: flex;");
     });
   }
   // Zotero.HTTP logs the URL and only masks a lowercase "key" parameter.

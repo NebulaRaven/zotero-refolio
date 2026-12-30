@@ -15,8 +15,11 @@ import { getElements } from "../../utils/dom.ts";
     declare spacer: any;
 
     declare libraryView: _ZoteroTypes.LibraryView | undefined;
+    /** The window whose toolbar and timers belong to this view. */
+    declare owner: Window;
     constructor(libraryView?: _ZoteroTypes.LibraryView) {
       this.libraryView = libraryView;
+      this.owner = libraryView?.ownerDocument.defaultView ?? window;
       this.active = true;
       this.cleanups = [];
       this.timers = new Set();
@@ -44,7 +47,7 @@ import { getElements } from "../../utils/dom.ts";
       }
       this.active = false;
       for (const timer of this.timers) {
-        window.clearTimeout(timer);
+        this.owner.clearTimeout(timer);
       }
       this.timers.clear();
       this.opacityTimer = undefined;
@@ -61,14 +64,25 @@ import { getElements } from "../../utils/dom.ts";
       }
     }
     registerShortcuts() {
-      const columnsViews = this.getViewGroups();
-      for (const columnsView of columnsViews) {
-        if (columnsView.shortcut) {
-          this.cleanups.push(registerShortcut(columnsView.shortcut, () => {
-            if (!this.libraryView || this.libraryView === ZoteroPane.libraryView) this.switchViewGroup(columnsView);
-          }, "key"));
+      const releases: Array<() => void> = [];
+      const release = () => releases.splice(0).forEach(unregister => unregister());
+      const register = () => {
+        release();
+        for (const columnsView of this.getViewGroups()) {
+          if (columnsView.shortcut) {
+            releases.push(registerShortcut(columnsView.shortcut, () => {
+              if (!this.libraryView || this.libraryView === ZoteroPane.libraryView) this.switchViewGroup(columnsView);
+            }, "key"));
+          }
         }
-      }
+      };
+      register();
+      // Views saved in one library tab or window also change the shortcuts of the others.
+      const observer = Zotero.Prefs.registerObserver(this.prefKey, register);
+      this.cleanups.push(() => {
+        Zotero.Prefs.unregisterObserver(observer);
+        release();
+      });
     }
     getViewGroups() {
       try {
@@ -78,6 +92,22 @@ import { getElements } from "../../utils/dom.ts";
         ztoolkit.log("Failed to parse saved Style view groups", error);
         return [];
       }
+    }
+    sortViewGroups(viewGroups) {
+      return viewGroups.sort((a, b) => Number(a.position) - Number(b.position));
+    }
+    /** Remove a saved view and store another in its place, if there is one. Views can share a name or columns, so only an identical record matches. */
+    replaceViewGroup(previous, next?) {
+      const viewGroups = this.getViewGroups();
+      const index = viewGroups.findIndex(viewGroup => this.isSame(viewGroup, previous));
+      if (index >= 0) {
+        viewGroups.splice(index, 1);
+      }
+      if (next) {
+        viewGroups.push(next);
+      }
+      Zotero.Prefs.set(this.prefKey, JSON.stringify(this.sortViewGroups(viewGroups)));
+      this.updateToolbarUI(1000);
     }
     getColumnModel() {
       const itemsView = (this.libraryView?.itemsView ?? requireItemsView());
@@ -123,10 +153,17 @@ import { getElements } from "../../utils/dom.ts";
         }
         const widths = Object.fromEntries(model.columns.filter(column => !column.hidden && typeof column.width === "number" && Number.isFinite(column.width)).map(column => [column.dataKey, column.width]));
         model.resize?.(widths, false);
+        // Zotero rebuilds the columns from the stored settings, so the current order has to be read first.
+        const sortField = itemsView.getSortField();
+        const sortDirection = itemsView.getSortDirection();
         model.storePrefs(prefs);
         const isCurrent = () => this.active && (this.libraryView?.itemsView ?? ZoteroPane.itemsView) === itemsView;
+        itemsView._sortedColumn = null;
         if (!(await resetItemsViewColumns(itemsView, isCurrent)) || !isCurrent()) {
           return;
+        }
+        if (itemsView.getSortField() !== sortField || itemsView.getSortDirection() !== sortDirection) {
+          await itemsView.sort();
         }
         await itemsView.refreshAndMaintainSelection?.();
       } catch (error) {
@@ -149,7 +186,7 @@ import { getElements } from "../../utils/dom.ts";
         return;
       }
       if (this.opacityTimer !== undefined) {
-        window.clearTimeout(this.opacityTimer);
+        this.owner.clearTimeout(this.opacityTimer);
         this.timers.delete(this.opacityTimer);
         this.opacityTimer = undefined;
       }
@@ -166,7 +203,7 @@ import { getElements } from "../../utils/dom.ts";
             active: "#FF597B",
             default: "#F9B5D0"
           };
-          const optionNode = ztoolkit.UI.createElement(document, "span", {
+          const optionNode = ztoolkit.UI.createElement(this.owner.document, "span", {
             styles: {
               display: "inline-block",
               borderRadius: "1em",
@@ -201,7 +238,10 @@ import { getElements } from "../../utils/dom.ts";
       }
     }
     buildToolbarUI() {
-      const toolbar = (this.libraryView ? this.libraryView.getElement("zotero-items-toolbar") : document.querySelector("#zotero-items-toolbar"))!;
+      // Elements of a second library tab carry the tab's id, which getElement() adds.
+      const getElement = (id: string) => this.libraryView ? this.libraryView.getElement(id) : this.owner.document.getElementById(id);
+      const toolbar = getElement("zotero-items-toolbar")!;
+      const searchSpinner = getElement("zotero-tb-search-spinner");
       const handleMouseEnter = () => {
         if (!this.active || !addon?.data?.alive) {
           return;
@@ -214,7 +254,7 @@ import { getElements } from "../../utils/dom.ts";
         }
         switchContainer.style.opacity = "0";
       };
-      const switchContainer = this.switchContainer = toolbar.insertBefore(ztoolkit.UI.createElement(document, "div", {
+      const switchContainer = this.switchContainer = toolbar.insertBefore(ztoolkit.UI.createElement(this.owner.document, "div", {
         styles: {
           display: "flex",
           flexDirection: "row",
@@ -223,22 +263,20 @@ import { getElements } from "../../utils/dom.ts";
           opacity: "0",
           transition: "opacity .23s linear"
         }
-      }), toolbar.querySelector("#zotero-tb-search-spinner"));
+      }), searchSpinner);
       this.cleanups.push(replaceOwnedProperty(toolbar, "onmouseenter", handleMouseEnter), replaceOwnedProperty(toolbar, "onmouseleave", handleMouseLeave));
-      this.spacer = toolbar.insertBefore(ztoolkit.UI.createElement(document, "spacer", {
+      this.spacer = toolbar.insertBefore(ztoolkit.UI.createElement(this.owner.document, "spacer", {
         namespace: "xul",
         attributes: {
           flex: "1"
         }
-      }), toolbar.querySelector("#zotero-tb-search-spinner"));
+      }), searchSpinner);
     }
     buildRightMenu() {
       const buildMenu = () => {
         if (this.libraryView && this.libraryView !== ZoteroPane.libraryView) return;
         this.schedule(() => {
-          const sort = views => {
-            return views.sort((a, b) => Number(a.position) - Number(b.position));
-          };
+          const document = this.owner.document;
           const addUpdateView = (columnsView, updating = false) => {
             const dialogData: { name: any; position: any; content: any; shortcut: any; recordCurrentView: boolean; loadCallback: () => void; unloadCallback: () => void; } & { _lastButtonId?: string; unloadLock?: { promise: Promise<void> } } = {
               name: columnsView.name || "",
@@ -247,6 +285,7 @@ import { getElements } from "../../utils/dom.ts";
               shortcut: columnsView.shortcut || "",
               recordCurrentView: !updating || this.isCurrent(columnsView),
               loadCallback: () => {
+                adjustDialogLayout(dialog);
                 listenShortcut(dialog.window.document.querySelector("#shortcut-input"), () => {});
               },
               unloadCallback: () => {
@@ -258,7 +297,7 @@ import { getElements } from "../../utils/dom.ts";
                   const dataKeys = dialogData.recordCurrentView ? this.getCurrentDataKeys() : columnsView.dataKeys;
                   const prefs = selectViewGroupPrefs(this.getColumnModel().getPrefs(), dataKeys, columnsView.prefs, updating, Boolean(dialogData.recordCurrentView));
                   if (name) {
-                    columnsViews.push({
+                    this.replaceViewGroup(columnsView, {
                       name,
                       position,
                       content,
@@ -266,9 +305,6 @@ import { getElements } from "../../utils/dom.ts";
                       prefs,
                       shortcut
                     });
-                    columnsViews = sort(columnsViews);
-                    Zotero.Prefs.set(this.prefKey, JSON.stringify(columnsViews));
-                    this.updateToolbarUI(1000);
                   }
                 }
               }
@@ -361,7 +397,6 @@ import { getElements } from "../../utils/dom.ts";
               centerscreen: true,
               resizable: true
             });
-            adjustDialogLayout(dialog);
           };
           const addButton = async (disabled = false) => {
             if (document.querySelector("#add-save-item")) {
@@ -396,8 +431,7 @@ import { getElements } from "../../utils/dom.ts";
           const colViewPopup = document.createElementNS(ns, "menupopup");
           colViewPopup.setAttribute("anonid", "column-view-group-popup");
           colViewPrimaryMenu.appendChild(colViewPopup);
-          let columnsViews = this.getViewGroups();
-          columnsViews = sort(columnsViews);
+          const columnsViews = this.sortViewGroups(this.getViewGroups());
           let isAdded = false;
           for (const columnsView of columnsViews) {
             isAdded = isAdded || this.isCurrent(columnsView);
@@ -434,12 +468,7 @@ import { getElements } from "../../utils/dom.ts";
                   },
                   listeners: [{
                     type: "command",
-                    listener: () => {
-                      columnsViews = columnsViews.filter(e => {
-                        return !this.isSame(e.dataKeys, columnsView.dataKeys);
-                      });
-                      addUpdateView(columnsView, true);
-                    }
+                    listener: () => addUpdateView(columnsView, true)
                   }]
                 }, {
                   namespace: "xul",
@@ -450,17 +479,13 @@ import { getElements } from "../../utils/dom.ts";
                   listeners: [{
                     type: "command",
                     listener: () => {
-                      if (!window.confirm(getString("ui-remove-view-confirm", { args: { name: columnsView.name } }))) {
+                      if (!this.owner.confirm(getString("ui-remove-view-confirm", { args: { name: columnsView.name } }))) {
                         return;
                       }
-                      columnsViews = columnsViews.filter(e => {
-                        return !this.isSame(e.dataKeys, columnsView.dataKeys);
-                      });
-                      Zotero.Prefs.set(this.prefKey, JSON.stringify(columnsViews));
+                      this.replaceViewGroup(columnsView);
                       if (!colViewPopup.querySelector("menuitem[checked=true]")) {
                         addButton();
                       }
-                      this.updateToolbarUI(1000);
                     }
                   }]
                 }]
@@ -477,7 +502,7 @@ import { getElements } from "../../utils/dom.ts";
       if (!this.active) {
         return undefined;
       }
-      const timer = window.setTimeout(() => {
+      const timer = this.owner.setTimeout(() => {
         this.timers.delete(timer);
         if (!this.active) {
           return;

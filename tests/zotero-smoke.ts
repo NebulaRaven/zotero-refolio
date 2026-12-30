@@ -825,7 +825,6 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
         const second = await waitFor(() => win.ZoteroPane.libraryViews?.find(v => v.tabID === id && v.loaded),
           'New library tab did not finish loading') as _ZoteroTypes.LibraryView;
         assert(tabs.selectedIsLibrary && second !== original, 'Second tab is not a library');
-        await waitFor(() => second.itemsView.tree?._columns?.onResize?.name === 'onResize', 'Second tab column resize handler missing');
         await waitFor(() => (second.querySelector('.sp-graph iframe') as GraphFrame | null)?.contentWindow?.renderer, 'New tab graph did not initialize');
         assert(firstGraph?.isConnected && original.querySelector('.sp-graph') === firstGraph, 'Opening another tab removed the first graph');
         await waitFor(() => second.getElement('zotero-tag-selector')?.querySelector('.nested-tags'), 'Second tag selector was not initialized');

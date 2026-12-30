@@ -1,12 +1,10 @@
 import type { TagElementProps } from "zotero-plugin-toolkit";
 import type { EditableText } from '../../../types/ui.ts';
-import { requireItemsView } from "../../utils/zoteroPane.ts";
-import { clearPref } from "../../utils/prefs.ts";
 import { import_dayjs,import_relativeTime,import_runes,import_utc } from "./itemTree.ts";
 import { getDayjsLocale } from "../../utils/date.ts";
 import { KeyedTaskGate } from "../../utils/keyedTaskGate.ts";
 import { replaceOwnedProperty } from "../../utils/ownedResource.ts";
-import { installItemTreeColumnResetGuard,waitForItemsViewTree } from "../../utils/zoteroPane.ts";
+import { installItemTreeColumnResetGuard,redrawItemRow,refreshItemsViews,waitForItemsViewTree } from "../../utils/zoteroPane.ts";
 import { suppressDeprecatedItemTreeColumnWarnings,unregisterItemTreeColumnIfRegistered } from "./itemTreeColumnLifecycle.ts";
 import { acquirePatch } from "../../platform/zotero/patches.ts";
 import { installItemTreeRenderPatch } from "./itemTreeRenderPatch.ts";
@@ -16,10 +14,10 @@ import { startItemTreeContributions } from "./itemTreeLifecycle.ts";
 import { adjustDialogLayout,escapeExceptAllowedTags,getColoredTags,getPublicationTitle,isEnabel,isOnlyEmoji,lineProgress,registerShortcut,updatePublicationTags } from "../../utils/base.ts";
 import { getString, getPreferenceOptionLabel, getErrorMessage } from "../../utils/locale.ts";
 
-import { spGetJournalRanks,spGetManualJournalRecord,spOpenSettings,spRefreshJournalViews } from "../../../app/manualRanks.ts";
+import { spGetJournalRanks,spGetManualJournalRecord,spOpenSettings } from "../../../app/manualRanks.ts";
 import { spGetAutomaticJournalRanks, spCloseJournalStorage } from "../../../app/journalLookup.ts";
 import { spRegisterMenu } from "../../../app/menus.ts";
-import { buildRatingStorageUpdate,isLegacyRatingTagName,isStatusTagName,resolveRating } from "./ratingTags.ts";
+import { buildRatingStorageUpdate,isLegacyRatingTagName,isStatusTagName,parseRatingStorageLocation,resolveRating } from "./ratingTags.ts";
 import { getPref,setPref } from "../../utils/prefs.ts";
 import { spDisplayDate } from "../../../core/dates.ts";
 import { isTitleColumnItem,reconcileTitleCellDecorations } from "./titleCell.ts";
@@ -28,23 +26,74 @@ import ColorRNA_default from "color-rna";
 import { Tags } from "../tags/tags.ts";
 import { garden_default, gardenMetricField } from "../../utils/garden.ts";
 import { easyscholar_default } from "../../utils/easyscholar.ts";
-import { getFirstSelectedLibraryID } from "../../utils/zoteroSelection.ts";
 import { buildMenuPopup } from "../../platform/zotero/menu.ts";
-import { mountColumnFieldPicker } from "./columnFieldPicker.ts";
+import { mountColumnFieldPicker,parseColumnFields } from "./columnFieldPicker.ts";
 import { ItemBoxPatchRegistry } from "./itemBoxPatchRegistry.ts";
 import { registerNotify } from "../../platform/zotero/notifier.ts";
   import_dayjs.default.extend(import_relativeTime.default);
   import_dayjs.default.locale(getDayjsLocale(Zotero.locale));
   import_dayjs.default.extend(import_utc.default);
+  /** The value a preference has before the user changes it. */
+  const getDefaultPref = (key: string) => {
+    const branch = Services.prefs.getDefaultBranch(`${config.prefsPrefix}.`);
+    switch (branch.getPrefType(key)) {
+      case branch.PREF_BOOL:
+        return branch.getBoolPref(key);
+      case branch.PREF_INT:
+        return branch.getIntPref(key);
+      default:
+        return branch.getStringPref(key);
+    }
+  };
+  /** Replace a cell's text; in the first column the text shares the cell with the item type icon. */
+  const setCellText = (cell: HTMLElement, text: string) => {
+    (cell.querySelector<HTMLElement>(".cell-text") ?? cell).innerText = text;
+  };
+  /** Zotero's info pane; `item` is the item it shows. */
+  type InfoBox = Element & { item?: Zotero.Item; render(): void };
+  /** Items drawn without the ranks of their journal, by journal title. */
+  const itemsAwaitingRanks = new Map<string, Set<number>>();
+  /** Look up a journal that has no stored ranks, then draw the items waiting for them again. */
+  function requestJournalRanks(tree: Pick<ItemTree, "localStorage" | "publicationUpdateGate" | "scheduleTimeout" | "updateInfoBoxes">, item: Zotero.Item, publicationTitle: string) {
+    const isMissing = () => spGetAutomaticJournalRanks(tree.localStorage, publicationTitle) === undefined;
+    if (tree.localStorage.loadError || !isMissing() || getPref("publicationTagsColumn.automaticUpdates") === false) {
+      return;
+    }
+    const waiting = itemsAwaitingRanks.get(publicationTitle) ?? new Set();
+    itemsAwaitingRanks.set(publicationTitle, waiting.add(item.id));
+    if (!tree.publicationUpdateGate.tryStart(publicationTitle)) {
+      return;
+    }
+    tree.scheduleTimeout(async () => {
+      try {
+        await updatePublicationTags(tree.localStorage, publicationTitle, "automatic");
+        if (!isMissing()) {
+          itemsAwaitingRanks.delete(publicationTitle);
+          waiting.forEach(redrawItemRow);
+          tree.updateInfoBoxes();
+        }
+      } catch (e) {
+        ztoolkit.log(e);
+      } finally {
+        tree.publicationUpdateGate.finish(publicationTitle);
+      }
+    });
+  }
   export class ItemTree {
     declare active: boolean;
     declare cleanups: Array<() => void | Promise<void>>;
-    declare timers: Set<number>;
+    /** Cancels each pending timer in the window that started it. */
+    declare timers: Set<() => void>;
     declare cache: { pdfPageNum: {}; };
     declare pageNumCacheKeys: string[];
     declare publicationUpdateGate: KeyedTaskGate;
     // Cell decorations for Zotero's own columns; the row may also be a collection or search in the trash.
-    declare patchRenderCell: Array<{ key: string; renderCell(cell: HTMLElement, index: number, row: Zotero.Item | Zotero.Collection | Zotero.Search | undefined): HTMLElement }>;
+    declare patchRenderCell: Array<{ key: string; renderCell(cell: HTMLElement, index: number, row: Zotero.Item | Zotero.Collection | Zotero.Search | undefined, selected: boolean): HTMLElement }>;
+    /** The column header last pressed in any window, whose settings its menu offers. */
+    declare columnHeader: Element | null | undefined;
+    /** The info pane of every library view in use, and the rows that columns add to them. */
+    declare infoBoxes: Set<InfoBox>;
+    declare infoBoxRows: Set<{ attach(infoBox: InfoBox): void; release(infoBox: InfoBox): void }>;
     declare ready: Promise<void>;
     declare localStorage: LocalStorage;
     declare disposal?: Promise<void>;
@@ -59,8 +108,10 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       this.pageNumCacheKeys = [];
       this.publicationUpdateGate = new KeyedTaskGate();
       this.patchRenderCell = [];
+      this.infoBoxes = new Set();
+      this.infoBoxRows = new Set();
       this.ready = this.init();
-      const renderCell = (item, key) => {
+      const renderCell = (item, key, doc) => {
         try {
           const getColumnObj = () => {
             if (Zotero.ItemTreeManager._columnManager) {
@@ -72,16 +123,16 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
           const dataKey = "stylepersonal-" + key;
           const columnObj = getColumnObj();
           if (!columnObj[dataKey]) {
-            return ztoolkit.UI.createElement(document, "span");
+            return ztoolkit.UI.createElement(doc, "span");
           }
           // A column registered without these callbacks throws into the catch below.
           return columnObj[dataKey].renderCell!(-1, columnObj[dataKey].dataProvider!(item, dataKey), {
             ...columnObj[dataKey], dataKey, label: columnObj[dataKey].label || dataKey,
-            className: ""
-          }, false, document);
+            className: "", item
+          }, false, doc);
         } catch (e) {
           ztoolkit.log(e);
-          return ztoolkit.UI.createElement(document, "span");
+          return ztoolkit.UI.createElement(doc, "span");
         }
       };
       this.trackCleanup(replaceOwnedProperty(addon.api, "renderCell", renderCell));
@@ -111,8 +162,9 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       return tracked;
     }
     scheduleTimeout(callback, delay = 0) {
-      const timer = window.setTimeout(() => {
-        this.timers.delete(timer);
+      const owner = window;
+      const timer = owner.setTimeout(() => {
+        this.timers.delete(cancel);
         if (!this.active || !addon.data.alive) {
           return;
         }
@@ -125,8 +177,8 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
           ztoolkit.log("Item-tree timer failed", error);
         }
       }, delay);
-      this.timers.add(timer);
-      return timer;
+      const cancel = () => owner.clearTimeout(timer);
+      this.timers.add(cancel);
     }
     addRenderCellPatch(patch) {
       if (this.active) {
@@ -139,16 +191,49 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       const releaseRender = acquirePatch(prototype, "_renderCell", () => installItemTreeRenderPatch(
         prototype, this.patchRenderCell, () => this.active && addon.data.alive,
         error => ztoolkit.log("Failed to decorate an item-tree cell", error)));
-      let active = true;
-      const resize = registerColumnResizeFix(itemsView, owner, () => active && this.active && addon.data.alive)
-        .catch(error => { Zotero.logError(error); });
-      return async () => {
-        active = false;
+      const releaseHeaders = acquirePatch(owner.document, "columnHeader", () => this.watchColumnHeaders(owner.document));
+      // Every library tab of Zotero 11 has an info pane with this id; Zotero 10 has one per window.
+      const releaseInfoBox = this.attachInfoBox((itemsView.domEl.closest("library-view") ?? owner.document).querySelector("info-box#zotero-editpane-info-box")!);
+      return () => {
+        releaseInfoBox();
+        releaseHeaders();
         releaseRender();
         releaseReset();
-        const cleanup = await resize;
-        cleanup?.();
       };
+    }
+    /** Note which column header of a window is pressed, since Zotero's column menu does not tell. */
+    watchColumnHeaders(doc: Document) {
+      const capture = (event: MouseEvent) => {
+        this.columnHeader = (event.target as Element | null)?.closest?.(".virtualized-table-header .cell");
+      };
+      doc.addEventListener("mousedown", capture);
+      return () => {
+        doc.removeEventListener("mousedown", capture);
+        if (this.columnHeader?.ownerDocument === doc) {
+          this.columnHeader = undefined;
+        }
+      };
+    }
+    attachInfoBox(infoBox: InfoBox) {
+      this.infoBoxes.add(infoBox);
+      for (const rows of this.infoBoxRows) {
+        rows.attach(infoBox);
+      }
+      return () => {
+        this.infoBoxes.delete(infoBox);
+        // Each column wraps the pane's render function again, so the wrappers come off last to first.
+        for (const rows of [...this.infoBoxRows].reverse()) {
+          rows.release(infoBox);
+        }
+      };
+    }
+    /** Add the rows that the info panes do not show yet. */
+    updateInfoBoxes() {
+      for (const infoBox of this.infoBoxes) {
+        for (const rows of this.infoBoxRows) {
+          rows.attach(infoBox);
+        }
+      }
     }
     async init() {
       if (!this.active) return;
@@ -166,6 +251,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
         };
         this.pageNumCacheKeys.length = 0;
         this.publicationUpdateGate.clear();
+        itemsAwaitingRanks.clear();
       });
       if (!(await waitForItemsViewTree(() => ZoteroPane.itemsView, () => this.active && addon.data.alive, () => Zotero.Promise.delay(100)))) {
         return;
@@ -229,7 +315,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
                     ztoolkit.log(e);
                   }
                 }
-                await spRefreshJournalViews();
+                await refreshItemsViews();
               }
             }]
           }]
@@ -240,6 +326,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
         start: () => {
           const relatedItemsCallback = async (selected: Zotero.Item[], operation = "add") => {
             const items = selected.filter(i => i.isRegularItem());
+            if (items.length < 2) return;
             for (const item1 of items) {
               for (const item2 of items) {
                 if (item1 != item2) {
@@ -273,8 +360,10 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
               }))
             }]
           });
-          const stopShortcut = registerShortcut("relatedItems.link.shortcut", async () => {
-            await relatedItemsCallback(ZoteroPane.getSelectedItems());
+          const stopShortcut = registerShortcut("relatedItems.link.shortcut", async event => {
+            // A window that only shows a reader must not link the papers selected in another one.
+            const { ZoteroPane } = event.view.browsingContext.topChromeWindow;
+            await relatedItemsCallback(ZoteroPane?.getSelectedItems() ?? []);
           });
           return () => {
             stopShortcut();
@@ -298,8 +387,8 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
         return this.disposal;
       }
       this.active = false;
-      for (const timer of this.timers) {
-        window.clearTimeout(timer);
+      for (const cancel of this.timers) {
+        cancel();
       }
       this.timers.clear();
       for (const cleanup of this.cleanups.splice(0).reverse()) {
@@ -313,7 +402,14 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       if (this.localStorage) this.disposal = spCloseJournalStorage(this.localStorage);
       return this.disposal;
     }
-    async registerColumn(key, getData, renderCell) {
+    /**
+     * Register a column whose cells are drawn by the plugin.
+     * Zotero sorts by the whole string from the data provider and moves on to the next sort field only when two are equal,
+     * so getData must not include anything that tells items apart; renderCell receives the row's item instead.
+     * An empty sortIndex marks an item without a value, which Zotero places as in its own text columns.
+     * emptyData is what renderCell draws for such an item; without it the cell stays blank.
+     */
+    async registerColumn(key, getData, renderCell, emptyData?) {
       if (!this.active || !addon.data.alive) {
         return false;
       }
@@ -332,15 +428,16 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
           }
           try {
             const data = getData(item);
-            return `${data.sortIndex}
+            return data.sortIndex === "" ? "" : `${data.sortIndex}
 ${JSON.stringify(data.data)}`;
           } catch (e) {
             ztoolkit.log(e);
             return "";
           }
         },
-        renderCell: (index, data, column) => {
-          const span = ztoolkit.UI.createElement(document, "span");
+        renderCell: (index, data, column, _isFirstColumn, doc) => {
+          // Zotero shows the raw data when the cell comes from the document of another window.
+          const span = ztoolkit.UI.createElement(doc, "span");
           span.style.pointerEvents = "auto";
           span.style.display = "flex";
           span.style.alignItems = "center";
@@ -349,13 +446,18 @@ ${JSON.stringify(data.data)}`;
           }
           span.className = `cell ${column.className}`;
           span.style.textOverflow = "clip";
-          if (!data) {
-            return span;
-          }
-          try {
-            data = JSON.parse(data.split("\n")[1]);
-          } catch {
-            ztoolkit.log("error", key, data);
+          const item = column.item;
+          if (data) {
+            try {
+              data = JSON.parse(data.split("\n")[1]);
+            } catch {
+              ztoolkit.log("error", key, data);
+              return span;
+            }
+          } else if (emptyData && item instanceof Zotero.Item) {
+            // Other rows without data are collections and searches in the trash.
+            data = emptyData;
+          } else {
             return span;
           }
           if (!data) {
@@ -364,7 +466,7 @@ ${JSON.stringify(data.data)}`;
             return span;
           }
           try {
-            return renderCell(span, data, index);
+            return renderCell(span, data, index, item, column.selected);
           } catch (e) {
             ztoolkit.log(data, e);
             return span;
@@ -390,10 +492,6 @@ ${JSON.stringify(data.data)}`;
         });
       }
       return registered;
-    }
-    isSelectedRow(index) {
-      const rowNode = document.querySelector(`#item-tree-main-default-row-${index}`) || document.querySelector(`#item-tree-main-row-${index}`);
-      return rowNode?.classList.contains("selected");
     }
     getCachedPageNum(itemID) {
       const cache = this.cache.pdfPageNum;
@@ -439,8 +537,11 @@ ${JSON.stringify(data.data)}`;
       for (const dataKey of ["dateAdded", "dateModified"] as const) {
         this.addRenderCellPatch({
           key: dataKey,
-          renderCell: (cellSpan, index) => {
-            const item = requireItemsView().getRow(index).ref;
+          renderCell: (cellSpan, index, item) => {
+            // Collections and searches in the trash have no dates.
+            if (!item?.[dataKey]) {
+              return cellSpan;
+            }
             const dateType = getPref(`${dataKey}Column.dateType`);
             const format = getPref(`${dataKey}Column.format`);
             const delatHour = getPref(`${dataKey}Column.deltaHour`) ?? "system";
@@ -451,11 +552,7 @@ ${JSON.stringify(data.data)}`;
             } else if (dateType == "relative") {
               dateText = date.fromNow();
             }
-            if (cellSpan.classList.contains("first-column")) {
-              cellSpan.lastChild.innerText = dateText;
-            } else {
-              cellSpan.textContent = dateText;
-            }
+            setCellText(cellSpan, dateText);
             return cellSpan;
           }
         });
@@ -479,7 +576,7 @@ ${JSON.stringify(data.data)}`;
     async title() {
       this.addRenderCellPatch({
         key: "title",
-        renderCell: (cellSpan, index, itemRef) => {
+        renderCell: (cellSpan, index, itemRef, selected) => {
           if (!isTitleColumnItem(itemRef)) {
             return cellSpan;
           }
@@ -512,7 +609,7 @@ ${JSON.stringify(data.data)}`;
             tagsAfterTitle: Boolean(Zotero.Prefs.get("ui.tagsAfterTitle"))
           });
           let color = getPref(`titleColumn.color`);
-          if (this.isSelectedRow(index)) {
+          if (selected) {
             color = "#fff";
           }
           const opacity = getPref(`titleColumn.opacity`);
@@ -566,7 +663,7 @@ ${JSON.stringify(data.data)}`;
       this.trackCleanup(registerShortcut("titleTranslate.shortcut", async e => {
         const key = "titleColumn.translate";
         setPref(key, !getPref(key));
-        await requireItemsView().refreshAndMaintainSelection();
+        await refreshItemsViews();
       }));
     }
     async readTime() {
@@ -597,7 +694,7 @@ ${JSON.stringify(data.data)}`;
             }
           };
         }
-      }, (span, data, index) => {
+      }, (span, data, index, item, selected) => {
         span.style.display = "flex";
         span.style.flexDirection = "row";
         span.style.justifyContent = "space-between";
@@ -608,7 +705,7 @@ ${JSON.stringify(data.data)}`;
         const isProgress = getPref(`readTime.progress`);
         const isText = getPref(`readTime.text`);
         if (isProgress && sec > 0) {
-          const progressNode = lineProgress(sec, parseFloat(getPref(`readTime.max`)), this.isSelectedRow(index) ? "#fff" : getPref(`readTime.color`), getPref(`readTime.opacity`));
+          const progressNode = lineProgress(sec, parseFloat(getPref(`readTime.max`)), selected ? "#fff" : getPref(`readTime.color`), getPref(`readTime.opacity`));
           if (isText) {
             progressNode.style.marginRight = "0.5em";
           }
@@ -617,7 +714,7 @@ ${JSON.stringify(data.data)}`;
           progressNode.style.flexGrow = "1";
         }
         if (isText) {
-          span.appendChild(ztoolkit.UI.createElement(document, "span", {
+          span.appendChild(ztoolkit.UI.createElement(span.ownerDocument, "span", {
             styles: {
               display: "inline-block",
               // width: "2em",
@@ -657,20 +754,21 @@ ${JSON.stringify(data.data)}`;
     }
     async tags() {
       const key = "tags";
+      const getTags = item => getColoredTags(item).filter(i => !isStatusTagName(i.tag));
       await this.registerColumn(key, item => {
-        let coloredTags = getColoredTags(item);
-        coloredTags = coloredTags.filter(i => !isStatusTagName(i.tag));
+        const tags = getTags(item);
         return {
-          sortIndex: coloredTags.length,
-          data: coloredTags.length > 0 ? coloredTags : false
+          // Items are sorted by the number of tags, and those with the same tags stay together.
+          sortIndex: [tags.length, ...tags.map(({ tag }) => tag)].join(" "),
+          data: tags.length > 0
         };
-      }, (span, data, index) => {
+      }, (span, _data, _index, item) => {
         span.style.position = "relative";
         span.style.display = "flex";
         span.style.alignItems = "center";
         span.style.height = "100%";
         const getTagSpan = (tag, color) => {
-          const tagSpan = ztoolkit.UI.createElement(document, "span");
+          const tagSpan = ztoolkit.UI.createElement(span.ownerDocument, "span");
           tagSpan.style.position = "absolute";
           tagSpan.className = "tag-swatch";
           tagSpan.style.display = "inline-block";
@@ -685,14 +783,10 @@ ${JSON.stringify(data.data)}`;
           }
           return tagSpan;
         };
-        const tags = data;
         const align = getPref(`tagsColumn.align`);
         let offset = 0;
         const margin = parseFloat(getPref(`tagsColumn.margin`));
-        if (!tags) {
-          return span;
-        }
-        tags.forEach(tagObj => {
+        getTags(item).forEach(tagObj => {
           const tag = tagObj.tag;
           const color = tagObj.color;
           if (tag.startsWith("#")) {
@@ -730,20 +824,20 @@ ${JSON.stringify(data.data)}`;
           if (!this.active || !addon.data.alive) {
             return;
           }
-          this.scheduleTimeout(async () => {
-            await requireItemsView().refreshAndMaintainSelection();
-          });
+          this.scheduleTimeout(refreshItemsViews);
         };
         const originalSetColor = Zotero.Tags.setColor;
-        const wrappedSetColor = async function (this: _ZoteroTypes.Tags, id, name, color, pos) {
-          await originalSetColor.call(this, id, name, color, pos);
+        const wrappedSetColor = async function (this: _ZoteroTypes.Tags, ...args: Parameters<_ZoteroTypes.Tags["setColor"]>) {
+          const result = await originalSetColor.apply(this, args);
           refresh();
+          return result;
         };
         this.trackCleanup(replaceOwnedProperty(Zotero.Tags, "setColor", wrappedSetColor));
         const originalRemoveFromLibrary = Zotero.Tags.removeFromLibrary;
-        const wrappedRemoveFromLibrary = async function (this: _ZoteroTypes.Tags, libraryID, tagIDs) {
-          await originalRemoveFromLibrary.call(this, libraryID, tagIDs);
+        const wrappedRemoveFromLibrary = async function (this: _ZoteroTypes.Tags, ...args: Parameters<_ZoteroTypes.Tags["removeFromLibrary"]>) {
+          const result = await originalRemoveFromLibrary.apply(this, args);
           refresh();
+          return result;
         };
         this.trackCleanup(replaceOwnedProperty(Zotero.Tags, "removeFromLibrary", wrappedRemoveFromLibrary));
       } catch (error) {
@@ -752,21 +846,24 @@ ${JSON.stringify(data.data)}`;
     }
     async textTags() {
       const key = "textTags";
-      await this.registerColumn(key, item => {
+      const getTags = item => {
         const coloredTags = getColoredTags(item);
-        let tags = item.getTags().filter(tag => coloredTags.map(colored => colored.tag).indexOf(tag.tag) == -1);
-        tags = [...coloredTags, ...tags.sort((a, b) => a.tag > b.tag ? 1 : -1)].filter(i => i.tag);
+        const tags = item.getTags().filter(tag => coloredTags.map(colored => colored.tag).indexOf(tag.tag) == -1);
+        return [...coloredTags, ...tags.sort((a, b) => a.tag > b.tag ? 1 : -1)].filter(i => i.tag);
+      };
+      await this.registerColumn(key, item => {
+        const tags = getTags(item);
         return {
           sortIndex: tags.map(i => i.tag).join(" "),
-          data: tags.length > 0 ? tags : false
+          data: tags.length > 0
         };
-      }, (span, data, index) => {
+      }, (span, _data, _index, item, selected) => {
         const margin = getPref(`${key}Column.margin`);
         const padding = getPref(`${key}Column.padding`);
         const getTagSpan = (tag, backgroundColor) => {
           const _backgroundColor = getPref(`${key}Column.backgroundColor`);
           let textColor = getPref(`${key}Column.textColor`);
-          textColor = textColor == "auto" && this.isSelectedRow(index) ? "#fff" : textColor;
+          textColor = textColor == "auto" && selected ? "#fff" : textColor;
           backgroundColor = backgroundColor || _backgroundColor || "#fadec9";
           const c = new ColorRNA_default(backgroundColor);
           const [red, green, blue] = c.rgb();
@@ -774,7 +871,7 @@ ${JSON.stringify(data.data)}`;
           hsl[2] = 40;
           const deepColor = c.HSL(hsl).getHex();
           const opacity = parseFloat(getPref(`${key}Column.opacity`));
-          const tagSpan = ztoolkit.UI.createElement(document, "span", {
+          const tagSpan = ztoolkit.UI.createElement(span.ownerDocument, "span", {
             namespace: "html",
             styles: {
               backgroundColor: `rgba(${red}, ${green}, ${blue}, ${opacity})`,
@@ -789,11 +886,7 @@ ${JSON.stringify(data.data)}`;
           });
           return tagSpan;
         };
-        const tags = data;
-        if (!tags) {
-          return span;
-        }
-        tags.forEach(tagObj => {
+        getTags(item).forEach(tagObj => {
           const tag = tagObj.tag;
           let color = tagObj.color;
           const userColor = addon.api.storage!.get({
@@ -855,19 +948,7 @@ ${JSON.stringify(data.data)}`;
           };
         }
         const data = spGetJournalRanks(this.localStorage, publicationTitle);
-        if (!this.localStorage.loadError && spGetAutomaticJournalRanks(this.localStorage, publicationTitle) === undefined && getPref("publicationTagsColumn.automaticUpdates") !== false) {
-          if (this.publicationUpdateGate.tryStart(publicationTitle)) {
-            this.scheduleTimeout(async () => {
-              try {
-                await updatePublicationTags(this.localStorage, publicationTitle, "automatic");
-              } catch (e) {
-                ztoolkit.log(e);
-              } finally {
-                this.publicationUpdateGate.finish(publicationTitle);
-              }
-            });
-          }
-        }
+        requestJournalRanks(this, item, publicationTitle);
         if (data == undefined) {
           return {
             sortIndex: invalidIndex,
@@ -919,9 +1000,11 @@ ${JSON.stringify(data.data)}`;
         }).join(".");
         return {
           sortIndex: s,
-          data: { publicationTitle, ranks: data }
+          data: true
         };
-      }, (span, { publicationTitle, ranks: data }) => {
+      }, (span, _data, _index, item) => {
+        const publicationTitle = getPublicationTitle(item);
+        const data = spGetJournalRanks(this.localStorage, publicationTitle) ?? {};
         span.addEventListener("click", async () => {
           try {
             if (this.localStorage.loadError) throw this.localStorage.loadError;
@@ -932,7 +1015,7 @@ ${JSON.stringify(data.data)}`;
               type: "default"
             }).show();
             await updatePublicationTags(this.localStorage, publicationTitle, "column-click");
-            await spRefreshJournalViews();
+            await refreshItemsViews();
           } catch (error) { window.alert(getErrorMessage(error)); }
         });
         if (Object.keys(data).length == 0) {
@@ -1007,7 +1090,7 @@ ${JSON.stringify(data.data)}`;
           const [red, green, blue] = c.rgb();
           const hsl = c.HSL();
           hsl[2] = 40;
-          span.appendChild(ztoolkit.UI.createElement(document, "span", {
+          span.appendChild(ztoolkit.UI.createElement(span.ownerDocument, "span", {
             styles: {
               backgroundColor: `rgba(${red}, ${green}, ${blue}, ${opacity})`,
               // color: textColor == "auto" ? `rgba(${red}, ${green}, ${blue}, 1)` : textColor,
@@ -1115,7 +1198,7 @@ ${JSON.stringify(data.data)}`;
           sourceSelect.addEventListener("blur", () => toggleKeyRows(sourceSelect.value));
         }
       });
-      this.patchItemBox(key, "", getPref(`publicationColumn.fields`).split(/,\s*/));
+      this.patchItemBox(key, "", parseColumnFields(getPref(`publicationColumn.fields`)));
     }
     async IF() {
       await this.localStorage.lock.promise;
@@ -1131,22 +1214,10 @@ ${JSON.stringify(data.data)}`;
           };
         }
         const data = spGetJournalRanks(this.localStorage, publicationTitle);
-        if (!this.localStorage.loadError && spGetAutomaticJournalRanks(this.localStorage, publicationTitle) === undefined && getPref("publicationTagsColumn.automaticUpdates") !== false) {
-          if (this.publicationUpdateGate.tryStart(publicationTitle)) {
-            this.scheduleTimeout(async () => {
-              try {
-                await updatePublicationTags(this.localStorage, publicationTitle, "automatic");
-              } catch (e) {
-                ztoolkit.log(e);
-              } finally {
-                this.publicationUpdateGate.finish(publicationTitle);
-              }
-            });
-          }
-        }
+        requestJournalRanks(this, item, publicationTitle);
         if (data == undefined || !data[field]) {
           return {
-            sortIndex: "",
+            sortIndex: "0",
             data: false
           };
         }
@@ -1154,7 +1225,7 @@ ${JSON.stringify(data.data)}`;
           sortIndex: String(Number(Number(data[field]) * 100)),
           data: data[field]
         };
-      }, (span, data, index) => {
+      }, (span, data, index, item, selected) => {
         span.style.display = "flex";
         span.style.flexDirection = "row";
         span.style.justifyContent = "space-between";
@@ -1163,7 +1234,7 @@ ${JSON.stringify(data.data)}`;
         const isText = getPref(`IFColumn.text`);
         const progressType = getPref(`IFColumn.progressType`);
         if (isProgress && IF > 0) {
-          const progressNode = lineProgress(IF, parseFloat(getPref(`IFColumn.max`)), this.isSelectedRow(index) ? "#fff" : getPref(`IFColumn.color`), getPref(`IFColumn.opacity`), progressType);
+          const progressNode = lineProgress(IF, parseFloat(getPref(`IFColumn.max`)), selected ? "#fff" : getPref(`IFColumn.color`), getPref(`IFColumn.opacity`), progressType);
           if (isText) {
             progressNode.style.marginRight = "0.5em";
           }
@@ -1172,7 +1243,7 @@ ${JSON.stringify(data.data)}`;
           progressNode.style.flexGrow = "1";
         }
         if (isText) {
-          span.appendChild(ztoolkit.UI.createElement(document, "span", {
+          span.appendChild(ztoolkit.UI.createElement(span.ownerDocument, "span", {
             styles: {
               display: "inline-block",
               // width: "2em",
@@ -1227,19 +1298,15 @@ ${JSON.stringify(data.data)}`;
         if (tag) {
           return {
             sortIndex: tag.tag,
-            data: { ...tag, itemID: item.id }
+            data: { tag: tag.tag, color: tag.color }
           };
         } else {
           return {
             sortIndex: "",
-            data: {
-              tag: false,
-              color: "",
-              itemID: item.id
-            }
+            data: false
           };
         }
-      }, (span, data, index) => {
+      }, (span, data, index, item, selected) => {
         span.style.display = "inline-flex";
         span.style.height = "100%";
         span.style.alignItems = "center";
@@ -1251,7 +1318,7 @@ ${JSON.stringify(data.data)}`;
           const hsl = c.HSL();
           hsl[2] = 35;
           const deepColor = c.HSL(hsl).getHex();
-          const statusNode = ztoolkit.UI.createElement(document, "div", {
+          const statusNode = ztoolkit.UI.createElement(span.ownerDocument, "div", {
             namespace: "html",
             tag: "div",
             children: [{
@@ -1319,7 +1386,7 @@ ${JSON.stringify(data.data)}`;
           return statusNode;
         };
         if (tag.tag) {
-          const statusNode = createTagNode(tag, this.isSelectedRow(index));
+          const statusNode = createTagNode(tag, selected);
           span.appendChild(statusNode);
         } else {
           span.style.display = "inline-block";
@@ -1327,14 +1394,23 @@ ${JSON.stringify(data.data)}`;
           span.style.height = "100%";
           span.style.pointerEvents = "auto";
         }
+        const setStatus = async (tagName: string) => {
+          for (const itemTag of item.getTags()) {
+            if (isStatusTagName(itemTag.tag)) {
+              item.removeTag(itemTag.tag);
+            }
+          }
+          item.addTag(tagName);
+          await item.saveTx();
+        };
         span.addEventListener("click", async () => {
+          if (!item?.isEditable()) {
+            return;
+          }
           const rect = span.getBoundingClientRect();
-          const rowNode = document.querySelector(`#item-tree-main-row-${index}`) || document.querySelector(`#item-tree-main-default-row-${index}`);
-          const _rect = rowNode!.getBoundingClientRect();
-          rect.y = _rect.y;
-          const libraryID = getFirstSelectedLibraryID() ?? Zotero.Libraries.userLibraryID;
+          rect.y = span.closest(".row").getBoundingClientRect().y;
           let coloredTags: Array<{ tag: string; color?: string; position?: number }> = [];
-          const colors = await Zotero.Tags.getColors(libraryID);
+          const colors = await Zotero.Tags.getColors(item.libraryID);
           for (const tagName of colors.keys()) {
             const coloredTag = { ...colors.get(tagName), tag: tagName };
             coloredTags.push(coloredTag);
@@ -1349,12 +1425,13 @@ ${JSON.stringify(data.data)}`;
               tag: "menuitem"
             });
           }
+          const win = span.ownerDocument.defaultView;
           const menupopup = buildMenuPopup({
-            x: rect.left + 5 + window.screenX,
-            y: rect.top + window.screenY + 6
+            x: rect.left + 5 + win.screenX,
+            y: rect.top + win.screenY + 6
           }, children);
           const menuitems = [...menupopup.querySelectorAll("menuitem")];
-          const menuFontSize = Zotero.isWin ? window.getComputedStyle(document.querySelector("#zotero-pane")!)?.getPropertyValue("--zotero-font-size") || "1em" : undefined;
+          const menuFontSize = Zotero.isWin ? win.getComputedStyle(span.ownerDocument.querySelector("#zotero-pane"))?.getPropertyValue("--zotero-font-size") || "1em" : undefined;
           for (let i = 0; i < menuitems.length; i++) {
             const menuitem = menuitems[i];
             try {
@@ -1375,19 +1452,7 @@ ${JSON.stringify(data.data)}`;
             } catch {
               menuitem.remove();
             }
-            menuitem.addEventListener("command", async () => {
-              const item = Zotero.Items.get(tag.itemID);
-              if (!item) {
-                return;
-              }
-              item.getTags().forEach(itemTag => {
-                if (isStatusTagName(itemTag.tag)) {
-                  item.removeTag(itemTag.tag);
-                }
-              });
-              item.addTag(coloredTags[i].tag);
-              await item.saveTx();
-            });
+            menuitem.addEventListener("command", () => setStatus(coloredTags[i].tag));
           }
           if (menuitems.length > 0) {
             ztoolkit.UI.appendElement({
@@ -1401,47 +1466,48 @@ ${JSON.stringify(data.data)}`;
             },
             listeners: [{
               type: "command",
-              listener: () => {
-                const statusName = window.prompt(getString("ui-enter-status-name"));
-                const color = window.prompt(getString("ui-enter-status-color"), "#6196bc");
-                const item = Zotero.Items.get(tag.itemID);
-                if (!item) {
+              listener: async () => {
+                const statusName = window.prompt(getString("ui-enter-status-name"))?.trim();
+                if (!statusName) {
                   return;
                 }
-                if (statusName && color && color?.startsWith("#")) {
-                  const tagName = "/" + statusName.trim();
-                  item.addTag(tagName);
-                  Zotero.Tags.setColor(item.libraryID, tagName, color, 12);
-                  item.saveTx();
-                } else {
-                  window.alert(getString("ui-invalid-status"));
+                const color = window.prompt(getString("ui-enter-status-color"), "#6196bc");
+                if (color === null) {
+                  return;
                 }
+                if (!color.startsWith("#")) {
+                  window.alert(getString("ui-invalid-status"));
+                  return;
+                }
+                const tagName = "/" + statusName;
+                // The column shows only colored tags, so the color has to exist before the item is drawn again.
+                await Zotero.Tags.setColor(item.libraryID, tagName, color, 12);
+                await setStatus(tagName);
               }
             }]
           }, menupopup);
         });
         return span;
-      });
+      }, { tag: false, color: "" });
     }
     async rating() {
       const key = "rating";
+      // Notes and attachments have no Extra field to keep a rating in.
+      const canRate = item => item?.isEditable() && (item.isRegularItem() || parseRatingStorageLocation(getPref("ratingColumn.storage")) === "tag");
       await this.registerColumn(key, item => {
         const rating = this.resolveItemRating(item).value;
         return {
           sortIndex: rating,
           data: {
-            rate: rating,
-            id: item.id
+            rate: rating
           }
         };
-      }, (span, data, index) => {
+      }, (span, data, index, item, selected) => {
         const isInItemBox = index == -1;
-        if (!isInItemBox) {
-          if (!this.isSelectedRow(index) && data.rate == 0) {
-            return span;
-          }
+        const isShowUnSelected = isInItemBox || selected && canRate(item);
+        if (!isShowUnSelected && data.rate == 0) {
+          return span;
         }
-        const isShowUnSelected = this.isSelectedRow(index) || isInItemBox;
         span.style.pointerEvents = "auto";
         const selectedStar = getPref("ratingColumn.selectedStar") || "⭐";
         const unselectedStar = getPref("ratingColumn.unselectedStar") || "🌙";
@@ -1460,8 +1526,7 @@ ${JSON.stringify(data.data)}`;
             listeners: [{
               type: "click",
               listener: async () => {
-                const item = await Zotero.Items.getAsync(data.id);
-                if (!item) {
+                if (!canRate(item)) {
                   return;
                 }
                 const tags = item.getTags();
@@ -1531,11 +1596,10 @@ ${JSON.stringify(data.data)}`;
         return {
           sortIndex: s,
           data: {
-            text: s,
-            id: item.id
+            text: s
           }
         };
-      }, (span, data, index) => {
+      }, (span, data, index, item) => {
         span.style.pointerEvents = "auto";
         span.style.width = "100%";
         if (data.text == "") {
@@ -1551,11 +1615,13 @@ ${JSON.stringify(data.data)}`;
             title: data.text
           }
         }, span);
-        const editableText = document.createXULElement("editable-text") as EditableText;
+        const doc: Document = span.ownerDocument;
+        const editableText = doc.createXULElement("editable-text") as EditableText;
         editableText.setAttribute("fieldname", "extra");
         editableText.setAttribute("flex", "1");
         editableText.setAttribute("tight", Zotero.Prefs.get("extensions.zotero.uiDensity", true) ? "true" : "false");
         editableText.className = "remark-text";
+        editableText.readOnly = !item?.isEditable();
         editableText.value = data.text;
         const params = {
           fieldName: "extra",
@@ -1588,7 +1654,7 @@ ${JSON.stringify(data.data)}`;
             matchedValues = allValues.filter(i => i?.toLowerCase().indexOf(editableText.value.toLowerCase()) >= 0);
           }
           ztoolkit.log(matchedValues);
-          let container = document.querySelector("#" + id);
+          let container = doc.querySelector("#" + id);
           if (matchedValues.length > 0) {
             if (!container) {
               const rect = editableText.getBoundingClientRect();
@@ -1610,7 +1676,7 @@ ${JSON.stringify(data.data)}`;
                   borderRadius: "3px",
                   boxShadow: "-1px 10px 17px -7px rgba(0,0,0,0.4)"
                 }
-              }, document.documentElement);
+              }, doc.documentElement);
             }
             container!.querySelectorAll(".item").forEach(i => i.remove());
             for (const value of matchedValues) {
@@ -1640,24 +1706,20 @@ ${JSON.stringify(data.data)}`;
           }
         });
         editableText.addEventListener("blur", () => {
-          document.querySelector("#" + id)?.remove();
+          doc.querySelector("#" + id)?.remove();
         });
         editableText.addEventListener("change", async () => {
-          const item = Zotero.Items.get(data.id);
           if (!item) {
             return;
           }
-          let text = item.getField("extra");
-          if (text.indexOf("remark") >= 0) {
-            text = text.split("\n").filter(s => !s.startsWith("remark")).join("\n");
-          }
-          item.setField("extra", `remark: ${editableText.value.replace(/^remark:\s*/, "")}
-${text}`);
+          const remark = editableText.value.replace(/^remark:\s*/, "").trim();
+          const otherLines = item.getField("extra").split("\n").filter(line => !/^remark:(?:\s|$)/.test(line));
+          item.setField("extra", [...(remark ? [`remark: ${remark}`] : []), ...otherLines].join("\n"));
           await item.saveTx();
         });
         span.appendChild(editableText);
         return span;
-      });
+      }, { text: "" });
       this.patchItemBox(key, getString("column-" + key), "itemType", "before");
     }
     async creator() {
@@ -1689,11 +1751,7 @@ ${text}`);
             for (let i = 0; i < newCreators.length; i++) {
               textArray.push(format.replace(/\$\{firstName\}/g, newCreators?.[i]?.firstName || "").replace(/\$\{lastName\}/g, newCreators?.[i]?.lastName || "").replace(/\$\{firstCreator\}/g, firstCreator));
             }
-            if (cellSpan.querySelector(".cell-text")) {
-              cellSpan.querySelector(".cell-text").innerText = textArray.join(join);
-            } else {
-              cellSpan.innerText = textArray.join(join);
-            }
+            setCellText(cellSpan, textArray.join(join));
             return cellSpan;
           } catch (e) {
             ztoolkit.log("error creator", e);
@@ -1724,7 +1782,7 @@ ${text}`);
             return cellSpan;
           }
           try {
-            cellSpan.innerText = getPublicationTitle(item);
+            setCellText(cellSpan, getPublicationTitle(item));
           } catch (error) {
             ztoolkit.log("Failed to render publication title", error);
           }
@@ -1742,44 +1800,53 @@ ${text}`);
         return;
       }
       const key = "annotation";
+      const updatePageNum = async (item: Zotero.Item) => {
+        const attachment = await item.getBestAttachment();
+        const pages = attachment && await Zotero.FullText.getPages(attachment.id);
+        // Attachments without pages, such as snapshots, are indexed with an empty page count.
+        const pageNum = pages && pages.total || 0;
+        const changed = pageNum !== (this.getCachedPageNum(item.id) ?? 0);
+        this.setCachedPageNum(item.id, pageNum);
+        if (changed) {
+          redrawItemRow(item.id);
+        }
+        return attachment;
+      };
+      this.trackCleanup(registerNotify(["item"], (event, _type, ids) => {
+        // Zotero refreshes an attachment once its full text is indexed, and an item once a child is erased.
+        if (!["add", "modify", "refresh"].includes(event)) {
+          return;
+        }
+        const items = new Set<Zotero.Item | false | undefined>(ids.map(id => Zotero.Items.get(id)).map(item => item?.isAttachment() ? item.parentItem : item));
+        for (const item of items) {
+          if (item && this.getCachedPageNum(item.id) !== undefined) {
+            this.scheduleTimeout(() => updatePageNum(item));
+          }
+        }
+      }));
       await this.registerColumn(key, item => {
         const pageNum = this.getCachedPageNum(item.id);
-        if (pageNum === 0) {
-          return {
-            sortIndex: 0,
-            data: false
-          };
-        } else if (pageNum !== undefined) {
+        if (pageNum) {
           return {
             sortIndex: pageNum,
             data: {
-              pageNum,
-              id: item.id
+              pageNum
             }
-          };
-        } else {
-          this.scheduleTimeout(async () => {
-            if (!item || !item.isRegularItem()) {
-              return;
-            }
-            const pdfItem = await item.getBestAttachment();
-            if (!pdfItem) {
-              this.setCachedPageNum(item.id, 0);
-              return;
-            }
-            const pages = await Zotero.FullText.getPages(pdfItem.id);
-            const pageCount = pages ? pages.total : 0;
-            this.setCachedPageNum(item.id, pageCount);
-            if (!pageCount && pdfItem.getAnnotations().length > 0) {
-              await Zotero.Fulltext.indexItems([pdfItem.id]);
-            }
-          }, 3000);
-          return {
-            sortIndex: 0,
-            data: false
           };
         }
-      }, (span, data, index) => {
+        if (pageNum === undefined && item.isRegularItem()) {
+          this.scheduleTimeout(async () => {
+            const attachment = await updatePageNum(item);
+            if (attachment && !this.getCachedPageNum(item.id) && attachment.getAnnotations().length > 0) {
+              await Zotero.Fulltext.indexItems([attachment.id]);
+            }
+          }, 3000);
+        }
+        return {
+          sortIndex: 0,
+          data: false
+        };
+      }, (span, data, index, item) => {
         span.style.display = "inline-block";
         span.style.width = "100%";
         span.style.height = "70%";
@@ -1795,7 +1862,6 @@ ${text}`);
           }
         }, span);
         const pageNum = data.pageNum;
-        const item = Zotero.Items.get(data.id);
         this.scheduleTimeout(async () => {
           if (!item || !item.isRegularItem()) {
             return;
@@ -1859,22 +1925,19 @@ ${text}`);
     patchSetting(colKey, args, width = 253, afterOpen?) {
       const _colKey = colKey;
       colKey = `stylepersonal-${colKey}`;
-      let head;
       let active = true;
       let menuitem;
       const dialogCleanups = new Set<() => void>();
-      const captureColumn = event => {
-        head = event.target?.parentNode;
-      };
-      document.addEventListener("mousedown", captureColumn);
       const buildColumnSettings = () => {
+        const head = this.columnHeader;
         if (!active || !this.active || !head) {
           return;
         }
         if (!head.classList.contains(_colKey) && !head.classList.contains(colKey)) {
           return;
         }
-        const menupopup = [...document.querySelectorAll("#zotero-column-picker")].slice(-1)[0];
+        const doc = head.ownerDocument;
+        const menupopup = [...doc.querySelectorAll("#zotero-column-picker")].slice(-1)[0];
         if (!menupopup) {
           return;
         }
@@ -1883,7 +1946,7 @@ ${text}`);
             return;
           }
           const ns = "http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul";
-          menuitem = document.createElementNS(ns, "menuitem");
+          menuitem = doc.createElementNS(ns, "menuitem");
           menuitem.setAttribute("label", getString("column-setting") + " (" + head.textContent + ")");
           menupopup.appendChild(menuitem);
           menuitem.addEventListener("command", async () => {
@@ -1899,6 +1962,7 @@ ${text}`);
                 const dialogStyle = dialog.window.document.createElement("style");
                 dialogStyle.textContent = "html, body, body > vbox { background: var(--material-mix-quinary) !important; } body { margin: 0 !important; padding: 8px !important; }";
                 dialog.window.document.head.append(dialogStyle);
+                adjustDialogLayout(dialog);
                 const cleanups: Array<() => void> = [];
                 disposePickers = () => {
                   for (const cleanup of cleanups.splice(0).reverse()) {
@@ -1923,7 +1987,7 @@ ${text}`);
                   for (const arg of args) {
                     setPref(`${arg.prefKey}`, dialogData[arg.prefKey]);
                   }
-                  requireItemsView().refreshAndMaintainSelection();
+                  refreshItemsViews();
                 }
               }
             };
@@ -2032,8 +2096,7 @@ ${text}`);
                 listeners: [{
                   type: "click",
                   listener: () => {
-                    clearPref(`${arg.prefKey}`);
-                    const value = getPref(`${arg.prefKey}`);
+                    const value = getDefaultPref(`${arg.prefKey}`);
                     const inputNode = dialog.window.document.querySelector(`[data-bind="${arg.prefKey}"]`);
                     ztoolkit.log(inputNode, value);
                     inputNode[inputNode.getAttribute("data-prop")] = value;
@@ -2050,7 +2113,6 @@ ${text}`);
               centerscreen: true,
               resizable: true
             });
-            adjustDialogLayout(dialog);
             if (afterOpen) {
               this.scheduleTimeout(() => {
                 const cleanup = afterOpen(dialog);
@@ -2068,7 +2130,6 @@ ${text}`);
         for (const cleanup of dialogCleanups) {
           cleanup();
         }
-        document.removeEventListener("mousedown", captureColumn);
         menuitem?.remove();
         const callbacks = addon.data.patch._displayColumnPickerMenu!.data;
         const index = callbacks.indexOf(buildColumnSettings);
@@ -2089,7 +2150,7 @@ ${text}`);
         if (!active || !item || !targetNode || !addon.api.renderCell) {
           return;
         }
-        const span = addon.api.renderCell(item, key);
+        const span = addon.api.renderCell(item, key, targetNode.ownerDocument);
         if (span.children?.length == 0 && span.innerText.length == 0) {
           return;
         }
@@ -2124,12 +2185,11 @@ ${text}`);
         span.style.flexWrap = "wrap";
         rowSpan.querySelector(".meta-data")?.appendChild(span);
       }
-      const registerItemBox = async (selectors, getItem) => {
+      const registerItemBox = itemBox => {
         if (!active || !this.active || !addon.data.alive) {
           return;
         }
         itemBoxPatches.pruneDisconnected();
-        const itemBox = document.querySelector(selectors);
         if (!itemBox) {
           return;
         }
@@ -2137,27 +2197,24 @@ ${text}`);
           if (!active || !this.active || !addon.data.alive) {
             return;
           }
-          let div;
-          if (Array.isArray(targetKey)) {
-            div = targetKey.map(k => itemBox.querySelector(`.meta-row div[fieldname=${k}]`)).find(Boolean);
-          } else {
-            div = itemBox.querySelector(`.meta-row div[fieldname='${targetKey}']`);
-          }
-          if (div && !itemBox.querySelector(`.meta-row div[fieldname='${key}']`)) {
-            renderCellToItemBox(getItem(), div.parentNode);
+          try {
+            const labels = [...itemBox.querySelectorAll(".meta-row div[fieldname]")];
+            const find = name => labels.find(node => node.getAttribute("fieldname") === name);
+            const div = [targetKey].flat().map(find).find(Boolean);
+            if (div && !find(key)) {
+              renderCellToItemBox(itemBox.item, div.parentNode);
+            }
+          } catch (error) {
+            // Zotero draws the remaining sections after this one, so an error here must not reach it.
+            ztoolkit.log("Failed to render item-box field", key, error);
           }
         };
         if (!itemBoxPatches.has(itemBox)) {
           const originalRender = itemBox.render;
           const patchedRender = function (this: Element, ...args) {
-            try {
-              const result = originalRender.apply(this, args);
-              callback();
-              return result;
-            } catch (error) {
-              ztoolkit.log("Failed to render item-box field", key, error);
-              throw error;
-            }
+            const result = originalRender.apply(this, args);
+            callback();
+            return result;
           };
           const restoreRender = replaceOwnedProperty(itemBox, "render", patchedRender);
           itemBox[config.addonRef + key] = patchedRender;
@@ -2171,7 +2228,9 @@ ${text}`);
         }
         callback();
       };
-      registerItemBox("info-box#zotero-editpane-info-box", () => ZoteroPane.getSelectedItems()[0]);
+      const rows = { attach: registerItemBox, release: itemBox => itemBoxPatches.release(itemBox) };
+      this.infoBoxRows.add(rows);
+      this.infoBoxes.forEach(registerItemBox);
       const unregisterNotify = registerNotify(["tab"], async (event, type, ids, extraData) => {
         itemBoxPatches.pruneDisconnected();
         if (!active || !this.active || type != "tab") {
@@ -2187,108 +2246,28 @@ ${text}`);
             if (!isReaderEvent) {
               return;
             }
-            const item = Zotero.Reader.getByTabID(Zotero_Tabs.selectedID)?._item?.topLevelItem;
-            return registerItemBox(`item-details#${Zotero_Tabs.selectedID}-context info-box`, () => item);
+            for (const win of Zotero.getMainWindows()) {
+              const tabID = win.Zotero_Tabs.selectedID;
+              if (Zotero.Reader.getByTabID(tabID)) {
+                registerItemBox(win.document.querySelector(`item-details#${tabID}-context info-box`));
+              }
+            }
           }, 1000);
         }
       });
       return this.trackCleanup(() => {
         active = false;
         unregisterNotify();
+        this.infoBoxRows.delete(rows);
         itemBoxPatches.clear();
-        document.querySelectorAll(`.meta-row div[fieldname='${key}']`).forEach(node => node.closest(".meta-row")?.remove());
         if (key === "remark") {
-          document.querySelector("#remark-autocomplete")?.remove();
+          for (const win of Zotero.getMainWindows()) {
+            win.document.querySelector("#remark-autocomplete")?.remove();
+          }
         }
       });
     }
   };
-  /** A column of Zotero's VirtualizedTable, as far as the resize fix reads it. */
-  interface VirtualizedTableColumn { dataKey: string; width: number; fixedWidth?: boolean; staticWidth?: boolean; iconLabel?: unknown; }
-  /** The column model of a VirtualizedTable (tree._columns), whose onResize the resize fix replaces. */
-  interface VirtualizedTableColumns {
-    _columns: VirtualizedTableColumn[];
-    _columnStyleMap: Record<string, number>;
-    /** The table's <style> element; its rules are the per-column style rules. */
-    _stylesheet: { sheet: { cssRules: ArrayLike<CSSStyleRule> } };
-    _getPrefs(): Record<string, unknown>;
-    _getColumnPrefsToPersist(column: VirtualizedTableColumn): unknown;
-    _storePrefs(prefs: Record<string, unknown>): void;
-  }
-  export async function registerColumnResizeFix(itemsView: _ZoteroTypes.ItemTree, owner: Window, shouldContinue = () => true) {
-    const document = owner.document;
-    while (shouldContinue() && addon.data.alive && !itemsView.tree) {
-      await Zotero.Promise.delay(1000);
-    }
-    if (!shouldContinue() || !addon.data.alive || !itemsView.tree) {
-      return;
-    }
-    const tree = itemsView.tree;
-    const styleIDs = new Set<string>();
-    const onResize = function (this: VirtualizedTableColumns, columnWidths: Record<string, number>, storePrefs = false) {
-      const prefs = storePrefs ? this._getPrefs() : undefined;
-      for (const [rawDataKey, requestedWidth] of Object.entries(columnWidths)) {
-        const columnIndex = Number(rawDataKey);
-        const dataKey = Number.isInteger(columnIndex) && this._columns[columnIndex] ? this._columns[columnIndex].dataKey : rawDataKey;
-        const column = this._columns.find(candidate => candidate.dataKey === dataKey);
-        if (!column) {
-          continue;
-        }
-        const styleIndex = this._columnStyleMap[owner.CSS.escape(dataKey)];
-        const style = this._stylesheet.sheet.cssRules[styleIndex]?.style;
-        if (!style) {
-          continue;
-        }
-        const columnPadding = column.iconLabel ? 0 : 16;
-        let width = column.fixedWidth ? column.width : requestedWidth;
-        if (storePrefs && !column.fixedWidth) {
-          column.width = requestedWidth;
-          prefs![dataKey] = this._getColumnPrefsToPersist(column);
-        }
-        const fixedWidth = column.fixedWidth && column.width || column.staticWidth;
-        if (fixedWidth) {
-          style.setProperty("flex", "0 0", "important");
-          style.setProperty("max-width", `${width}px`, "important");
-          style.setProperty("min-width", `${width}px`, "important");
-        } else {
-          width -= columnPadding;
-          style.setProperty("flex-basis", `${width}px`);
-        }
-        const styleID = `${config.addonRef}-column-width-${dataKey}`;
-        ztoolkit.UI.appendElement({
-          id: styleID,
-          namespace: "html",
-          properties: {
-            innerHTML: fixedWidth ? `
-                .${dataKey}-item-tree-main-default {
-                  flex: 0 0 !important;
-                  max-width: ${width}px !important;
-                  min-width: ${width}px !important;
-                }
-              ` : `
-                .${dataKey}-item-tree-main-default {
-                  flex-basis: ${width}px !important;
-                }
-              `
-          },
-          removeIfExists: true,
-          tag: "style"
-        }, document.documentElement);
-        styleIDs.add(styleID);
-      }
-      if (storePrefs && prefs) {
-        this._storePrefs(prefs);
-      }
-    };
-    const restore = replaceOwnedProperty(tree._columns, "onResize", onResize);
-    return () => {
-      restore();
-      for (const styleID of styleIDs) {
-        document.getElementById(styleID)?.remove();
-      }
-      styleIDs.clear();
-    };
-  }
   export function describeTime(seconds) {
     if (seconds < 60) {
       return `${seconds}s`;

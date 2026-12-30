@@ -142,6 +142,3 @@ export function setPref(key: string, value: PreferenceValue): void;
 export function setPref(key: string, value: PreferenceValue): void {
   Zotero.Prefs.set(`${config.prefsPrefix}.${key}`, value, true);
 }
-export function clearPref(key: string): void {
-  Zotero.Prefs.clear(`${config.prefsPrefix}.${key}`, true);
-}

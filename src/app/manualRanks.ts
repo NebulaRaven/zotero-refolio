@@ -1,5 +1,6 @@
 import { getString, getErrorMessage } from "../upstream/utils/locale.ts";
 import { getPref,setPref } from "../upstream/utils/prefs.ts";
+import { refreshItemsViews } from "../upstream/utils/zoteroPane.ts";
 import { spNormalizeJournalName,spPublicationNames } from "../core/journals.ts";
 import { spEffectiveRanks,spManualRankFields,spManualRankRecord,spReadManualRanks,spSaveManualRankRecord,spValidateManualRank } from "../core/manualRanks.ts";
 import { config } from "../upstream/config.ts";
@@ -20,23 +21,13 @@ export function spGetManualJournalRecord(title) {
 export function spGetJournalRanks(storage, title) {
   return spEffectiveRanks(spGetAutomaticJournalRanks(storage, title), spGetManualJournalRecord(title));
 }
-export async function spRefreshJournalViews() {
-  const views = new Set<_ZoteroTypes.ItemTree>();
-  for (const win of Zotero.getMainWindows()) {
-    const pane = win.ZoteroPane;
-    if (pane?.libraryViews) {
-      for (const view of pane.libraryViews) if (view.loaded && view.itemsView) views.add(view.itemsView);
-    } else if (pane?.itemsView) views.add(pane.itemsView);
-  }
-  await Promise.all([...views].map(async view => {
-    if (!view._uninitialized) await view.refreshAndMaintainSelection();
-  }));
-}
 
 export function spOpenSettings(journal?: string) {
-  if (journal) addon.api.pendingManualJournal = journal;
+  const { openManualJournal } = addon.api;
+  // Settings that are open show the journal at once; otherwise the page picks it up when it is drawn.
+  addon.api.pendingManualJournal = openManualJournal ? undefined : journal;
   const win = Zotero.Utilities.Internal.openPreferences("stylepersonal-preferences");
-  addon.api.openManualJournal?.(journal);
+  openManualJournal?.(journal);
   return win;
 }
 export function spRegisterSettingsMenu() {
@@ -187,7 +178,7 @@ export function spRenderManualRanks(doc, parent, status) {
         if (storage.loadError) throw storage.loadError;
         updated = await updatePublicationTags(storage, journal, "settings");
       }
-      await spRefreshJournalViews();
+      await refreshItemsViews();
       if (!active || generation !== currentGeneration) return;
       refreshSaved(); renderLookup();
       if (queryChanged && (!storage || updated === undefined)) {
@@ -213,7 +204,7 @@ export function spRenderManualRanks(doc, parent, status) {
       await storage.lock.promise;
       if (storage.loadError) throw storage.loadError;
       const updated = await updatePublicationTags(storage, journal, "settings");
-      await spRefreshJournalViews();
+      await refreshItemsViews();
       if (!active || generation !== currentGeneration) return;
       renderLookup();
       status.textContent = updated === undefined ? getString("ui-journal-lookup-failed") : getString("ui-journal-ratings-updated");
