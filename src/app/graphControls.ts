@@ -1,13 +1,16 @@
 import { getString, getErrorMessage } from "../upstream/utils/locale.ts";
 import { spElement,spLoadUIStyles,spSelect,spSelectOptions } from "./ui.ts";
-import { spCancelCitationUpdate, spFetchCitationRelations, spObserveCitationUpdate } from "./citations.ts";
-import { getFirstSelectedLibraryID } from "../upstream/utils/zoteroSelection.ts";
+import { spCancelCitationUpdate, spFetchCitationRelations, spObserveCitationUpdate, spUnfinishedCitationLibraries } from "./citations.ts";
 import { spBuildCitationAnalysis } from "./citationAnalysis.ts";
 import { getPref,setPref } from "../upstream/utils/prefs.ts";
-import { spFilterGraph } from "../core/graph.ts";
+import { spFilterGraph, spNormalizeDOI } from "../core/graph.ts";
 import { spBuildGenealogyControls } from "./genealogy.ts";
 import { spBuildManualCitationControls } from "./manualCitations.ts";
 // SPDX-License-Identifier: AGPL-3.0-or-later
+/** The view a graph opens with: the default from the settings, else the last one chosen, else the first available. */
+export function spInitialGraphMode(modes: string[]): string | undefined {
+  return [getPref("graphView.defaultMode"), getPref("graphView.mode"), ...modes].find(mode => modes.includes(mode));
+}
 export function spBuildGraphControls(view, container) {
   const doc = container.ownerDocument;
   const create = spElement.bind(null, doc);
@@ -50,12 +53,24 @@ export function spBuildGraphControls(view, container) {
       fetchCitations.disabled = true;
       const scope = range.value === "view" || range.value === "library" || range.value === "resume" ? range.value : "selected";
       try {
-        const libraryID = getFirstSelectedLibraryID(view.libraryView?.collectionsView);
-        if (!libraryID) throw new Error("ui-error-citations-read-only");
-        const host = view.libraryView?.itemsView ?? ZoteroPane;
-        const rows = scope === "selected" ? host.getSelectedItems() : scope === "view" ? host.getSortedItems() : undefined;
-        const itemIDs = rows?.filter(item => item.libraryID === libraryID && item.isRegularItem?.() && !item.deleted).map(item => item.id);
-        await spFetchCitationRelations({ libraryID, itemIDs, scope, isCurrent: () => view.active && getFirstSelectedLibraryID(view.libraryView?.collectionsView) === libraryID });
+        const rows: Zotero.Item[] | undefined = scope === "selected" ? view.itemsView.getSelectedItems() : scope === "view" ? view.itemsView.getSortedItems() : undefined;
+        const papers = rows?.filter(item => item.isRegularItem?.() && !item.deleted && spNormalizeDOI(item.getField("DOI")));
+        // An update covers one library, so papers from several libraries are updated and confirmed library by library.
+        const found = papers ? [...new Set(papers.map(item => item.libraryID))]
+          : scope === "resume" ? await spUnfinishedCitationLibraries(view.libraryIDs) : view.libraryIDs;
+        const libraryIDs: number[] = found.length ? found : view.libraryIDs.slice(0, 1);
+        if (!libraryIDs.length) throw new Error("ui-error-citations-read-only");
+        const errors: unknown[] = [];
+        for (const libraryID of libraryIDs) {
+          try {
+            // The papers were chosen with the click, so another selection on the left does not drop the remaining libraries.
+            const result = await spFetchCitationRelations({ libraryID, itemIDs: papers?.filter(item => item.libraryID === libraryID).map(item => item.id), scope,
+              isCurrent: () => view.active });
+            if (result === "paused") break;
+          } catch (error) { errors.push(error); }
+        }
+        // A read-only library does not keep the others from being updated.
+        if (errors.length) throw errors[0];
       }
       finally { if (view.active) fetchCitations.disabled = false; }
     }));
@@ -92,9 +107,9 @@ export function spBuildGraphControls(view, container) {
   const refresh = create("button", filters, getString("ui-refresh")); refresh.type = "button";
   const sync = () => {
     for (const [mode, button] of modeButtons) button.hidden = getPref(`graphView.modes.${mode}`) === false;
-    const requested = getPref("graphView.mode");
-    if (modeButtons.has(requested) && !modeButtons.get(requested).hidden) view.mode = requested;
-    else if (!view.mode || !modeButtons.has(view.mode) || modeButtons.get(view.mode).hidden) view.mode = [...modeButtons].find(([, button]) => !button.hidden)?.[0];
+    // Every library tab and window keeps the view chosen in it.
+    const shown = [...modeButtons.keys()].filter(mode => !modeButtons.get(mode).hidden);
+    if (!shown.includes(view.mode)) view.mode = spInitialGraphMode(shown);
     for (const [mode, button] of modeButtons) {
       button.setAttribute("aria-selected", String(mode === view.mode)); button.tabIndex = mode === view.mode ? 0 : -1;
     }
@@ -104,7 +119,9 @@ export function spBuildGraphControls(view, container) {
     manualCitations?.sync();
     citationAnalysis?.sync();
     scope.value = getPref("graphView.scope") || "selected"; depth.value = getPref("graphView.depth") || "1";
-    minYear.value = getPref("graphView.minYear") || ""; maxYear.value = getPref("graphView.maxYear") || "";
+    // The graph also refreshes in the background, which must not discard a year still being typed.
+    if (doc.activeElement !== minYear) minYear.value = getPref("graphView.minYear") || "";
+    if (doc.activeElement !== maxYear) maxYear.value = getPref("graphView.maxYear") || "";
     isolated.checked = Boolean(getPref("graphView.hideIsolated")); depth.disabled = scope.value === "all";
     expand.disabled = depth.disabled || depth.value === "2";
     if (view.genealogyPanel) view.genealogyPanel.hidden = view.mode !== "genealogy";

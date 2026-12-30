@@ -28,6 +28,7 @@ export interface PreferenceValues {
   "graphView.enable": boolean;
   "graphView.height": string;
   "graphView.mode": string;
+  "graphView.defaultMode": string;
   "graphView.modes.citations": boolean;
   "graphView.modes.note": boolean;
   "graphView.modes.author": boolean;

@@ -3,31 +3,95 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { script } from './source.mts';
 import { spFilterGraph, spSharedGraph } from '../src/core/graph.ts';
+import { replaceOwnedProperty } from '../src/upstream/utils/ownedResource.ts';
 
 const graphViewFile = new URL('../src/upstream/features/collections/graphView.ts', import.meta.url);
 async function loadGraphView(extra: Record<string, unknown> = {}) {
-  const ctx: vm.Context = { spFilterGraph, spSharedGraph, ztoolkit: { log() {} }, ...extra };
+  const ctx: vm.Context = { spFilterGraph, spSharedGraph, replaceOwnedProperty, ztoolkit: { log() {} }, ...extra };
+  vm.runInNewContext(await script(new URL('../src/app/graphControls.ts', import.meta.url), 'spInitialGraphMode'), ctx);
   vm.runInNewContext(await script(graphViewFile), ctx);
   return ctx;
 }
 
-test('tag hubs show the tag rather than their id and clicking one selects its papers', async () => {
-  let selected;
-  const selection = { addListener() {}, removeListener() {} };
-  const itemsView = { onSelect: selection, selectItems: ids => { selected = ids; } };
-  const ctx = await loadGraphView({ ZoteroPane: { itemsView }, requireItemsView: () => itemsView,
+/** A graph mounted in an item table, with the parts of Zotero's item tree it uses. */
+async function mountedGraph(prefs: Record<string, unknown> = {}) {
+  const selected: number[][] = [], keys: string[] = [];
+  const event = () => { const listeners = new Set<() => void>(); return { listeners, addListener: listener => { listeners.add(listener); }, removeListener: listener => { listeners.delete(listener); } }; };
+  const itemsView = { onSelect: event(), onRefresh: event(), selectItems: ids => { selected.push([...ids]); },
+    handled: {} as Record<string, (event: { target: unknown; key: string }) => unknown>,
+    // Zotero hands the table its bound handlers on every render.
+    forceUpdate() { this.handled = { keydown: this.handleKeyDown.bind(this), keyup: this.handleKeyUp.bind(this) }; },
+    handleKeyDown(event) { keys.push(`down ${event.key}`); return this === itemsView; },
+    handleKeyUp(event) { keys.push(`up ${event.key}`); return this === itemsView; } };
+  itemsView.forceUpdate();
+  const ctx = await loadGraphView({ ZoteroPane: { itemsView }, getPref: key => prefs[key],
     window: { ResizeObserver: class { observe() {} disconnect() {} } } });
   const nodes: Array<{ id: string; type: string; getDisplayText?: () => string }> = [
     { id: '1', type: 'item' }, { id: '2', type: 'item' }, { id: 'tag:Theory/a', type: 'tag' }];
   const renderer = { nodes, containerEl: { style: {} }, setData() {}, changed() {}, onResize() {} };
-  const view = Object.create(ctx.GraphView.prototype);
-  Object.assign(view, { active: true, cleanups: [], mode: 'tag', refreshGraphView: async () => {} });
+  const view = Object.create(ctx.GraphView.prototype), input = {};
+  let refreshes = 0;
+  Object.assign(view, { active: true, cleanups: [], mode: 'tag', container: { contains: node => node === input },
+    refreshGraphView: async () => {}, queueSelectionRefresh() { refreshes++; } });
   await view.initIFrame({ contentWindow: { renderer }, addEventListener() {}, removeEventListener() {} });
+  return { view, itemsView, nodes, renderer, selected, keys, input, get refreshes() { return refreshes; } };
+}
+
+test('tag hubs show the tag rather than their id and clicking one selects its papers', async () => {
+  const { view, nodes, renderer, selected } = await mountedGraph();
   const papers = [{ id: 1, tags: ['Theory/a'] }, { id: 2, tags: ['Theory/a'] }, { id: 3, tags: ['Method/a'] }];
   view.setData(spFilterGraph(spSharedGraph(papers, p => p.tags, 'tag'), [1]));
   assert.equal(nodes[2].getDisplayText!(), 'Theory/a');
   (renderer as any).onNodeClick({}, 'tag:Theory/a', 'tag');
-  assert.deepEqual([...selected], [1, 2]);
+  assert.deepEqual(selected, [[1, 2]]);
+});
+
+test('each opening of the graph shows the default view, or else keeps the view used in this tab', async () => {
+  const prefs: Record<string, unknown> = { 'graphView.mode': 'citations', 'graphView.defaultMode': 'last' }; let click!: () => Promise<void>;
+  const ctx = await loadGraphView({ config: { addonRef: 'test' }, getString: key => key, getPref: key => prefs[key], setPref: (key, value) => { prefs[key] = value; },
+    ztoolkit: { log() {}, UI: { insertElementBefore: ({ listeners }) => { click = listeners[0].listener; return { remove() {} }; } } } });
+  const refreshed: unknown[] = [], view = Object.create(ctx.GraphView.prototype);
+  Object.assign(view, { active: true, cleanups: [], mode: 'citations', rendererReady: undefined as Promise<void> | undefined, container: { style: { display: 'none' } },
+    libraryView: { tabID: 'tab', getElement: () => ({ nextElementSibling: {} }) },
+    syncControls() { this.mode ||= ctx.spInitialGraphMode(['citations', 'note', 'tag']); },
+    async ensureRenderer() { this.rendererReady ??= Promise.resolve(); }, async refreshGraphView() { refreshed.push(this.mode); }, async promptForCitationRelations() {} });
+  view.registerButton();
+  const open = async () => { await click(); const { mode } = view; await click(); return mode; };
+  // Another library tab switched its view while this graph was still closed.
+  prefs['graphView.mode'] = 'tag'; assert.equal(await open(), 'tag');
+  prefs['graphView.mode'] = 'note'; assert.equal(await open(), 'tag');
+  prefs['graphView.defaultMode'] = 'note'; assert.equal(await open(), 'note');
+  view.mode = 'tag'; assert.equal(await open(), 'note');
+  assert.deepEqual(refreshed, ['tag', 'note', 'note'], 'The first opening draws the graph on its own');
+});
+
+test('keys pressed in the graph stay out of the item table, which keeps its own', async () => {
+  const f = await mountedGraph();
+  const { keydown, keyup } = f.itemsView.handled;
+  // The table skips its own handling when the handler returns false.
+  assert.equal(keydown({ target: f.input, key: '2' }), false);
+  assert.equal(keyup({ target: f.input, key: 'Tab' }), false);
+  assert.deepEqual(f.keys, []);
+  assert.equal(keydown({ target: {}, key: '2' }), true);
+  assert.equal(keyup({ target: {}, key: 'Tab' }), true);
+  assert.deepEqual(f.keys, ['down 2', 'up Tab']);
+  for (const cleanup of f.view.cleanups) cleanup();
+  f.itemsView.forceUpdate();
+  assert.equal(f.itemsView.handled.keydown({ target: f.input, key: '2' }), true);
+});
+
+test('a search or tag filter refreshes a graph of the current view even with nothing selected', async () => {
+  const prefs: Record<string, unknown> = { 'graphView.scope': 'all' };
+  const f = await mountedGraph(prefs);
+  const { onRefresh, onSelect } = f.itemsView;
+  for (const listener of onRefresh.listeners) listener();
+  assert.equal(f.refreshes, 1);
+  // The selected scope does not depend on which rows are listed.
+  prefs['graphView.scope'] = 'selected';
+  for (const listener of onRefresh.listeners) listener();
+  assert.equal(f.refreshes, 1);
+  for (const cleanup of f.view.cleanups) cleanup();
+  assert.equal(onRefresh.listeners.size + onSelect.listeners.size, 0);
 });
 
 for (const tableID of ['item-tree-main-default', 'item-tree-main-recentlyRead', 'item-tree-main-default-tab-x1'])
@@ -74,9 +138,11 @@ async function graphFixture(rows: unknown[], prefs: Record<string, unknown> = {}
   const papers = [...rows, ...extra].filter((row): row is Paper => row instanceof Paper);
   const labelled: number[] = [], built: Paper[][] = [];
   const pane = { selected: [] as Paper[], getSortedItems: () => rows, getSelectedItems: () => pane.selected };
-  const ctx = await loadGraphView({ ZoteroPane: pane, getPref: key => prefs[key],
-    getFirstSelectedCollection: () => undefined, getFirstSelectedLibraryID: () => 1,
-    Zotero: { Item: Paper, Items: {
+  // ZoteroPane answers for the selected tab. With a reader in front that is its item, not the item list.
+  const readerItem = new Paper(99, '2024', ['reader']);
+  const ctx = await loadGraphView({ ZoteroPane: { itemsView: pane, getSortedItems: () => [readerItem], getSelectedItems: () => [readerItem] },
+    getPref: key => prefs[key], getFirstSelectedCollection: () => undefined, getFirstSelectedLibraryID: () => 1,
+    Zotero: { Item: Paper, Libraries: { userLibraryID: 1 }, Groups: { getLibraryIDFromGroupID: id => id === 5001 ? 7 : false }, Items: {
       get: id => papers.find(paper => paper.id === id),
       getAsync: async ids => papers.filter(paper => ids.includes(paper.id)),
       getByLibraryAndKey: (libraryID, key) => papers.find(paper => paper.libraryID === libraryID && paper.key === key)
@@ -104,6 +170,13 @@ test('the graph labels only papers that survive the filter and skips trash rows 
   assert.deepEqual({ ...(await f.view.getGraph()).nodes }, {});
 });
 
+test('a graph refreshed while a reader is in front still shows its own item list', async () => {
+  const papers = [new Paper(1, '2020', ['x']), new Paper(2, '2021', ['x']), new Paper(3, '2022', ['y'])];
+  const { view, pane } = await graphFixture(papers, { 'graphView.scope': 'selected' });
+  pane.selected = [papers[0]];
+  assert.deepEqual(Object.keys((await view.getGraph()).nodes).sort(), ['1', '2', 'tag:x']);
+});
+
 class Note extends Paper {
   declare parentItem?: Paper;
   declare links: number[];
@@ -127,6 +200,19 @@ test('numeric note tags have distinct nodes and never create a directed note lin
     assert.equal(nodes['tag:2024'].label, '2024');
     assert.deepEqual(Object.keys(nodes['tag:2024'].links), ['2']);
   }
+});
+
+test('note links are resolved in the library they name', async () => {
+  const groupNote = (id: number, key: string, html: string) => Object.assign(new Note(id, []), { libraryID: 7, key, getNote: () => html });
+  const link = (library: string, key: string) => `<a href="zotero://note/${library}/${key}/?line=2">Link</a>`;
+  // KEY2 exists in both libraries, and 7 is the library ID of the group with ID 5001.
+  const first = groupNote(11, 'KEY1', link('5001', 'KEY2') + link('u', 'KEY2') + link('5001', 'KEY1') + link('404', 'KEY2'));
+  const second = groupNote(12, 'KEY2', link('7', 'KEY1'));
+  const mine = new Note(2, []), linking = Object.assign(new Note(3, []), { getNote: () => link('5001', 'KEY1') });
+  const { view } = await graphFixture([first, second, mine, linking], { 'graphView.scope': 'all' });
+  view.mode = 'note';
+  const { nodes } = await view.getGraph();
+  assert.deepEqual([11, 12, 2, 3].map(id => Object.keys(nodes[id].links)), [['2', '12'], [], [], ['11']]);
 });
 
 test('note tags named after object properties remain selectable by their original labels', async () => {
@@ -175,10 +261,10 @@ async function liveGraph(rows: Paper[]) {
   let notify: ((...data: unknown[]) => void) | undefined, notifyTypes: string[] = [], notifyPriority: number | undefined, unregistered = 0;
   const pane = { selected: [] as Paper[], getSortedItems: () => rows, getSelectedItems: () => pane.selected };
   const addon = { api: {} as { refreshGraphView?: () => Promise<void> } };
-  const ctx = await loadGraphView({ ZoteroPane: pane, addon, getPref: key => key === 'graphView.mode' ? 'tag' : undefined,
+  const ctx = await loadGraphView({ ZoteroPane: { itemsView: pane }, addon, getPref: key => key === 'graphView.mode' ? 'tag' : undefined,
     getFirstSelectedCollection: () => undefined, getFirstSelectedLibraryID: () => 1,
     registerNotify: (types, callback, priority) => { notifyTypes = [...types]; notify = callback; notifyPriority = priority; return () => { unregistered++; }; },
-    // The items tree never appears, so initialization waits and leaves the renderer to the test.
+    // The item table never appears, so initialization waits and leaves the renderer to the test.
     document: { querySelectorAll: () => [], querySelector: () => null },
     window: { addEventListener() {}, removeEventListener() {}, setTimeout: fn => timers.push(fn), clearTimeout() {} },
     Zotero: { Item: Paper, Items: { get: id => rows.find(paper => paper.id === id) }, Promise: { delay: () => new Promise(() => {}) } } });

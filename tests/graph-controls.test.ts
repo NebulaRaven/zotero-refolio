@@ -6,6 +6,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
 import { domFixture } from './dom-fixture.ts';
+import { spNormalizeDOI } from '../src/core/graph.ts';
+import { replaceOwnedProperty } from '../src/upstream/utils/ownedResource.ts';
 
 test('graph resizing captures the pointer, enforces minimum height, saves on release and supports the keyboard', async () => {
   const events = new Map(), attributes = new Map(), saved: unknown[][] = [];
@@ -34,7 +36,8 @@ test('graph watches actual iframe size changes and disconnects the observer on c
   const renderer = { containerEl: { style: {} as Record<string, string> }, onResize() { resized++; } };
   const frame = { contentWindow: { renderer }, addEventListener() {}, removeEventListener() {} };
   const selection = { addListener() {}, removeListener() {} };
-  const ctx: vm.Context = { ZoteroPane: { itemsView: { onSelect: selection } }, requireItemsView: () => ({ onSelect: selection }),
+  const itemsView = { onSelect: selection, onRefresh: selection, handleKeyDown() {}, handleKeyUp() {}, forceUpdate() {} };
+  const ctx: vm.Context = { ZoteroPane: { itemsView }, replaceOwnedProperty,
     window: { ResizeObserver: class { constructor(fn) { notify = fn; } observe(target) { observed = target; } disconnect() { disconnected = true; } } } };
   vm.runInNewContext(await script(new URL('../src/upstream/features/collections/graphView.ts', import.meta.url)), ctx);
   const view = Object.create(ctx.GraphView.prototype);
@@ -61,13 +64,13 @@ async function controlsFixture(size = 2) {
     compareCitations, spGetCitationGraph: async () => ({ citationEdges: [{ source: 1, target: 2 }] }),
     spGetCitationReferences: async () => new Map(), spCancelCitationUpdate() {},
     spObserveCitationUpdate: listener => { listener(false); return () => {}; },
-    getFirstSelectedLibraryID: host => host?.libraryID ?? 1,
-    spCitationLibraryItems: async () => items, ZoteroPane: { getSelectedItems: () => items.slice(0, 2), getSortedItems: () => items },
+    spNormalizeDOI, spUnfinishedCitationLibraries: async () => [], Zotero: { Libraries: { get: id => ({ name: `Library ${id}` }) } },
+    spCitationLibraryItems: async libraryID => items.filter(item => item.libraryID === libraryID),
     spAddManualCitation: async (...ids) => { saved.push(ids); return true; }
   };
   for (const file of ['ui', 'manualCitations', 'citationAnalysis', 'graphControls']) vm.runInNewContext(await script(new URL(`../src/app/${file}.ts`, import.meta.url)), ctx);
-  const view = { active: true, mode: 'citations', modeFunction: { citations() {}, note() {}, author() {}, tag() {} },
-    cleanups: [], status: undefined, syncControls: undefined as (() => void) | undefined, refreshCitationPanels: undefined as (() => Promise<void> | undefined) | undefined,
+  const view = { active: true, mode: 'citations' as string | undefined, libraryIDs: [1], itemsView: { getSelectedItems: () => items.slice(0, 2), getSortedItems: () => items }, modeFunction: { citations() {}, note() {}, author() {}, tag() {} },
+    cleanups: [], status: undefined as { textContent: string } | undefined, syncControls: undefined as (() => void) | undefined, refreshCitationPanels: undefined as (() => Promise<void> | undefined) | undefined,
     refreshGraphView: async () => {}, setTheme() {}, fitGraph() { fitted++; }, promptForCitationRelations: async () => { prompted++; }
   };
   ctx.spBuildGraphControls(view, container);
@@ -105,8 +108,49 @@ test('every graph view can be hidden and restored, including when all views are 
   assert.equal((f.button('Fit') as any).disabled, true);
   f.preferences.set('graphView.modes.citations', true); f.view.syncControls!();
   assert.equal(f.view.mode, 'citations'); assert.equal(tabs.children[0].hidden, false);
-  f.preferences.set('graphView.modes.author', true); f.preferences.set('graphView.mode', 'author'); f.view.syncControls!();
-  assert.equal(f.view.mode, 'author', 'Settings must update the active view immediately');
+  f.preferences.set('graphView.modes.author', true); f.preferences.set('graphView.mode', 'author');
+  f.preferences.set('graphView.modes.citations', false); f.view.syncControls!();
+  assert.equal(f.view.mode, 'author', 'A hidden view is replaced by the last chosen one when that is shown');
+});
+
+test('switching the view in one library tab leaves the graph of another tab alone', async () => {
+  const f = await controlsFixture();
+  const other = { ...f.view, cleanups: [], mode: 'citations' }, container = new f.dom.Element();
+  f.ctx.spBuildGraphControls(other, container);
+  const add = container.querySelectorAll('button').find(element => element.textContent === 'Add citation');
+  await f.click(add);
+  await f.click(f.container.querySelector('.sp-graph-modes').children.find(button => button.dataset.mode === 'tag'));
+  assert.equal(f.view.mode, 'tag'); assert.equal(f.preferences.get('graphView.mode'), 'tag');
+  other.syncControls!();
+  assert.equal(other.mode, 'citations');
+  assert.equal(container.querySelector('.sp-manual-citation')!.hidden, false);
+  const created = { ...f.view, cleanups: [], mode: undefined as string | undefined };
+  f.ctx.spBuildGraphControls(created, new f.dom.Element());
+  assert.equal(created.mode, 'tag', 'A new graph starts with the last chosen view');
+});
+
+test('a default view opens new graphs, unless it is hidden, and leaves open graphs alone', async () => {
+  const f = await controlsFixture();
+  const open = () => {
+    const view = { ...f.view, cleanups: [], mode: undefined as string | undefined };
+    f.ctx.spBuildGraphControls(view, new f.dom.Element());
+    return view.mode;
+  };
+  f.preferences.set('graphView.mode', 'note');
+  f.preferences.set('graphView.defaultMode', 'last'); assert.equal(open(), 'note');
+  f.preferences.set('graphView.defaultMode', 'author'); assert.equal(open(), 'author');
+  f.view.syncControls!(); assert.equal(f.view.mode, 'citations');
+  f.preferences.set('graphView.modes.author', false); assert.equal(open(), 'note');
+});
+
+test('a background refresh keeps the year being typed', async () => {
+  const f = await controlsFixture();
+  const [minYear, maxYear] = f.container.querySelector('.sp-graph-filters').querySelectorAll('input');
+  f.preferences.set('graphView.minYear', '2010'); f.preferences.set('graphView.maxYear', '2020'); f.view.syncControls!();
+  minYear.focus(); minYear.value = '19'; maxYear.value = '19'; f.view.syncControls!();
+  assert.deepEqual([minYear.value, maxYear.value], ['19', '2020']);
+  f.container.focus(); f.view.syncControls!();
+  assert.equal(minYear.value, '2010');
 });
 
 test('native dropdown commands select and save the chosen value exactly once', async () => {
@@ -150,11 +194,67 @@ test('update scope uses the active library and distinguishes the view from the e
   assert.equal(f.updates[2].itemIDs, undefined);
   assert.equal(f.updates[2].scope, 'library');
   const item = { ...f.items[1], libraryID: 42 };
-  Object.assign(f.view, { libraryView: { collectionsView: { libraryID: 42 },
-    itemsView: { getSortedItems: () => [item, ...f.items, { libraryID: 42 }], getSelectedItems: () => [item] } } });
+  Object.assign(f.view, { libraryIDs: [42], itemsView: { getSortedItems: () => [item, { libraryID: 42 }], getSelectedItems: () => [item] } });
   range.value = 'view'; await f.click(f.button('Update citations'));
   assert.equal(f.updates[3].libraryID, 42);
   assert.deepEqual([...f.updates[3].itemIDs!], [2]);
+});
+
+test('citations are updated in every library the listed or selected papers come from', async () => {
+  const f = await controlsFixture(4);
+  f.items[1].libraryID = f.items[2].libraryID = 7;
+  const noDOI = { ...f.items[0], id: 5, libraryID: 9, getField: () => '' };
+  Object.assign(f.view, { libraryIDs: [1, 7, 9], itemsView: { getSortedItems: () => [...f.items, noDOI], getSelectedItems: () => [f.items[2]] } });
+  const range = f.container.querySelector('.sp-graph-actions').querySelector('menulist')!;
+  const update = async scope => {
+    f.updates.length = 0; range.value = scope; await f.click(f.button('Update citations'));
+    return f.updates.map(({ libraryID, itemIDs }) => [libraryID, itemIDs && [...itemIDs]]);
+  };
+  // The selected paper is in the second library, not in the first one selected on the left.
+  assert.deepEqual(await update('selected'), [[7, [3]]]);
+  assert.deepEqual(await update('view'), [[1, [1, 4]], [7, [2, 3]]]);
+  const { isCurrent } = f.updates[1] as unknown as { isCurrent(): boolean };
+  // Choosing another collection while the first library is looked up does not drop the second one.
+  f.view.libraryIDs = [1]; assert.equal(isCurrent(), true); f.view.libraryIDs = [1, 7, 9];
+  f.view.active = false; assert.equal(isCurrent(), false); f.view.active = true;
+  assert.deepEqual(await update('library'), [[1, undefined], [7, undefined], [9, undefined]]);
+  f.ctx.spUnfinishedCitationLibraries = async ids => ids.filter(id => id === 7);
+  assert.deepEqual(await update('resume'), [[7, undefined]]);
+  const fetch = f.ctx.spFetchCitationRelations;
+  f.ctx.spFetchCitationRelations = async options => { if (options.libraryID === 1) throw new Error('ui-error-citations-read-only'); return fetch(options); };
+  assert.deepEqual(await update('view'), [[7, [2, 3]]]);
+  assert.equal(f.view.status!.textContent, testGetErrorMessage(new Error('ui-error-citations-read-only')));
+  // Pausing ends the update, while declining one library still asks about the next.
+  for (const [result, asked] of [['paused', [1]], [false, [1, 7]]] as const) {
+    f.ctx.spFetchCitationRelations = async options => { await fetch(options); return result; };
+    assert.deepEqual((await update('view')).map(([libraryID]) => libraryID), asked);
+  }
+  f.ctx.spFetchCitationRelations = fetch;
+  // With nothing to update, the update itself reports why.
+  f.ctx.spUnfinishedCitationLibraries = async () => [];
+  assert.deepEqual(await update('resume'), [[1, undefined]]);
+  f.view.itemsView.getSelectedItems = () => [noDOI] as never;
+  assert.deepEqual(await update('selected'), [[1, []]]);
+});
+
+test('adding and managing citations covers every selected library and tells their papers apart', async () => {
+  const f = await controlsFixture(4);
+  f.items[2].libraryID = f.items[3].libraryID = 7;
+  Object.assign(f.view, { libraryIDs: [1, 7], itemsView: { getSelectedItems: () => f.items.slice(2), getSortedItems: () => f.items } });
+  await f.click(f.button('Add citation'));
+  const panel = f.container.querySelector('.sp-manual-citation'), fields = panel.querySelectorAll('menulist');
+  assert.deepEqual(fields.map(field => field.value), ['3', '4']);
+  assert.equal(fields[0].querySelectorAll('menuitem').length, 5);
+  assert.ok(fields[0].querySelectorAll('menuitem').some(option => option.getAttribute('label')!.endsWith(' · Library 7')));
+  await f.click(f.button('Save'));
+  assert.deepEqual(f.saved, [[3, 4]]);
+  f.ctx.spGetCitationSources = async items => items.slice(1).map(item => ({ source: 1, target: item.id, manual: true, crossref: false, ignored: false }));
+  await f.click(f.button('Manage citations'));
+  const manager = f.container.querySelector('.sp-citation-manager');
+  assert.equal(manager.querySelectorAll('strong').length, 3);
+  await f.click(f.button('Close'));
+  f.view.libraryIDs = [1]; await f.click(f.button('Add citation'));
+  assert.ok(!panel.querySelectorAll('menuitem').some(option => /Library/.test(option.getAttribute('label')!)));
 });
 
 test('manual citation searches are capped and find titles, authors and DOIs outside the initial results', async () => {
@@ -218,7 +318,7 @@ test('analysis follows data changes without resetting the direction or reopening
   f.ctx.spGetCitationGraph = async () => ({ citationEdges: [{ source: 2, target: 1 }] });
   await f.view.refreshCitationPanels?.();
   assert.deepEqual(path().querySelectorAll('button').map(button => button.textContent), ['Paper 2', 'Paper 1']);
-  f.ctx.ZoteroPane.getSelectedItems = () => [f.items[1]];
+  f.view.itemsView.getSelectedItems = () => [f.items[1]];
   f.view.syncControls?.();
   await f.view.refreshCitationPanels?.();
   assert.equal(panel.hidden, true);

@@ -1,7 +1,6 @@
 import { spAddManualCitation, spCitationLibraryItems, spEditCitation, spGetCitationSources } from "./citations.ts";
 import type { CitationOperation, CitationSource } from "./citations.ts";
 import { getString, getErrorMessage } from "../upstream/utils/locale.ts";
-import { getFirstSelectedLibraryID } from "../upstream/utils/zoteroSelection.ts";
 import { spElement, spSelect, spSelectOptions } from "./ui.ts";
 import type { SpElementFactory } from "./ui.ts";
 // SPDX-License-Identifier: AGPL-3.0-or-later
@@ -11,13 +10,15 @@ function paperLookup(items: Zotero.Item[]) {
   const byID = new Map(items.map(item => [item.id, item]));
   const labels = new Map<number, string>();
   const terms = new Map<number, string>();
+  const severalLibraries = new Set(items.map(item => item.libraryID)).size > 1;
   function describe(id: number) {
     if (!labels.has(id)) {
       const item = byID.get(id)!;
       const title = item.getDisplayTitle() || item.key;
       const authors = item.getCreators().map(person => [person.firstName, person.lastName].filter(Boolean).join(" "));
       const doi = item.getField("DOI");
-      labels.set(id, [title, authors[0], item.getField("year"), doi].filter(Boolean).join(" · "));
+      const library = severalLibraries && (Zotero.Libraries.get(item.libraryID) as Zotero.Library).name;
+      labels.set(id, [title, authors[0], item.getField("year"), doi, library].filter(Boolean).join(" · "));
       terms.set(id, [title, ...authors, doi].join(" ").toLowerCase());
     }
     return labels.get(id)!;
@@ -41,6 +42,10 @@ function paperLookup(items: Zotero.Item[]) {
   };
 }
 
+async function libraryPapers(libraryIDs: number[]) {
+  return (await Promise.all(libraryIDs.map(spCitationLibraryItems))).flat();
+}
+
 function searchWords(query: string) {
   return query.toLowerCase().trim().split(/\s+/).filter(Boolean);
 }
@@ -56,14 +61,14 @@ export function spBuildManualCitationControls(view, container: HTMLElement) {
   const create = spElement.bind(null, container.ownerDocument);
   const panel = create("div", container); panel.className = "sp-manual-citation"; panel.hidden = true;
   const manager = create("div", container); manager.className = "sp-citation-manager"; manager.hidden = true;
-  let generation = 0, libraryID: number;
+  let generation = 0, libraryIDs: number[] = [];
   let refreshManager: (() => Promise<void>) | undefined;
   const close = () => {
     generation++;
     refreshManager = undefined;
     for (const element of [panel, manager]) { element.hidden = true; element.replaceChildren(); }
   };
-  const current = (own: number) => view.active && own === generation && view.mode === "citations" && libraryID === getFirstSelectedLibraryID(view.libraryView?.collectionsView);
+  const current = (own: number) => view.active && own === generation && view.mode === "citations" && libraryIDs.join() === view.libraryIDs.join();
   view.cleanups.push(close);
   return {
     close,
@@ -71,11 +76,11 @@ export function spBuildManualCitationControls(view, container: HTMLElement) {
     sync() { if (!current(generation)) close(); },
     async open() {
       close(); const own = generation;
-      libraryID = getFirstSelectedLibraryID(view.libraryView?.collectionsView);
-      const items = await spCitationLibraryItems(libraryID);
+      libraryIDs = view.libraryIDs;
+      const items = await libraryPapers(libraryIDs);
       if (!current(own)) return;
       const papers = paperLookup(items);
-      const selected = (view.libraryView?.itemsView ?? ZoteroPane).getSelectedItems().filter(item => item.libraryID === libraryID && item.isRegularItem?.() && !item.deleted);
+      const selected = view.itemsView.getSelectedItems().filter(item => item.isRegularItem?.() && !item.deleted);
       create("strong", panel, getString("ui-add-citation"));
       const form = create("div", panel); form.className = "sp-citation-fields";
       const field = (label: string, initial?: number) => {
@@ -118,7 +123,7 @@ export function spBuildManualCitationControls(view, container: HTMLElement) {
     },
     async manage() {
       close(); const own = generation;
-      libraryID = getFirstSelectedLibraryID(view.libraryView?.collectionsView);
+      libraryIDs = view.libraryIDs;
       let records: CitationSource[] = [];
       let papers = paperLookup([]);
       let revision = 0;
@@ -175,7 +180,7 @@ export function spBuildManualCitationControls(view, container: HTMLElement) {
         const request = ++revision;
         const latest = () => current(own) && request === revision;
         try {
-          const items = await spCitationLibraryItems(libraryID);
+          const items = await libraryPapers(libraryIDs);
           if (!latest()) return;
           const sources = await spGetCitationSources(items);
           if (!latest()) return;

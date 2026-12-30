@@ -45,17 +45,18 @@ test('graph selection bursts coalesce and hidden graphs do not schedule work', a
 
 test('graph removes selection listeners from the original view after the host replaces it', async () => {
   const listeners = new Set(); let destroyed = 0;
-  const original = { onSelect: { addListener: fn => { listeners.add(fn); }, removeListener: fn => { listeners.delete(fn); } } };
+  const original = { onSelect: { addListener: fn => { listeners.add(fn); }, removeListener: fn => { listeners.delete(fn); } },
+    onRefresh: { addListener() {}, removeListener() {} }, forceUpdate() {} };
   let current = original;
   const renderer = { containerEl: { style: {} }, destroy() { destroyed++; } };
   const ctx = await load({ window: { removeEventListener() {}, ResizeObserver: class { observe() {} disconnect() {} } },
-    addon: { api: {} }, ZoteroPane: { itemsView: original }, requireItemsView: () => current }, 'upstream/features/collections/graphView.ts');
+    addon: { api: {} }, ZoteroPane: { itemsView: original }, requireItemsView: () => current }, 'upstream/utils/ownedResource.ts', 'upstream/features/collections/graphView.ts');
   const view = Object.create(ctx.GraphView.prototype);
   Object.assign(view, { active: true, cleanups: [], timers: new Set(), animationFrames: new Set(),
     container: { remove() {} }, refreshGraphView: async () => {} });
   await view.initIFrame({ contentWindow: { renderer }, addEventListener() {}, removeEventListener() {} });
   assert.equal(listeners.size, 1);
-  current = { onSelect: { addListener() {}, removeListener() { assert.fail('Wrong selection owner'); } } };
+  current = { ...original, onSelect: { addListener() {}, removeListener() { assert.fail('Wrong selection owner'); } } };
   view.destroy(); view.destroy();
   assert.equal(listeners.size, 0); assert.equal(destroyed, 1);
 });

@@ -16,7 +16,7 @@ export function spBuildCitationAnalysis(view: GraphView, container: HTMLElement,
   let generation = 0;
   let selected = "";
   let comparison: { source: number; libraryID: number; target?: number } | undefined;
-  const selection = () => (view.libraryView?.itemsView ?? ZoteroPane).getSelectedItems()
+  const selection = () => view.itemsView!.getSelectedItems()
     .filter((item: Zotero.Item) => item.isRegularItem?.() && !item.deleted);
   const signature = () => selection().map(item => item.id).join(",");
   const close = () => {

@@ -93,7 +93,7 @@ Under **Manage citations**, search by title, author, or DOI. You can reverse or 
 
 ## Literature graphs
 
-Click the **r** above the item list and switch views at the top of the graph. In Zotero 11, each library tab has its own graph, tag panel, and column controls.
+Click the **r** above the item list and switch views at the top of the graph. A graph opens in the last used view, or in the **Default view** you choose in Refolio settings. In Zotero 11, each library tab has its own graph, tag panel, and column controls.
 
 - In **Shared authors** or **Shared tags**, click an author or tag to select the corresponding papers.
 - In **Note links**, select a paper to explore links and tags in its child notes. Year filters use the parent paper’s publication year.

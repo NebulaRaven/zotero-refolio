@@ -538,13 +538,15 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
     await waitFor(() => graphFrame()!.contentWindow.renderer!.nodes.some(node => String(node.id) === String(target.id)), 'Clearing the year filter did not restore the paper');
     const handle = container.querySelector('.sp-graph-resizer')!;
     const height = Math.round(container.getBoundingClientRect().height);
-    handle.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+    // The toolkit keeps a pressed key until its keyup.
+    for (const type of ['keydown', 'keyup']) handle.dispatchEvent(new win.KeyboardEvent(type, { key: 'ArrowUp', bubbles: true }));
     assert(parseInt(api.getPref('graphView.height')) === height + 20, 'Keyboard graph resizing did not persist');
   });
   await check('Note graphs separate tags from item IDs and use parent publication years', async () => {
     const mode = api.getPref('graphView.mode'), year = api.getPref('graphView.minYear');
     const scope = api.getPref('graphView.scope');
     const ids = () => new Set(graphFrame()!.contentWindow.renderer!.nodes.map(node => String(node.id)));
+    const showMode = (name: string) => mainDocument.querySelector<HTMLButtonElement>(`#graph [data-mode=${name}]`)!.click();
     const older = new Zotero.Item('note'), newer = new Zotero.Item('note');
     older.libraryID = newer.libraryID = libraryID;
     older.parentID = target.id;
@@ -557,21 +559,20 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
     await newer.saveTx({ skipSelect: true });
     try {
       api.setPref('graphView.scope', 'all');
-      api.setPref('graphView.mode', 'note');
-      await addon.api.refreshGraphView!();
+      showMode('note');
+      await waitFor(() => ids().has(String(older.id)) && ids().has(String(newer.id)), 'Missing child notes', 50);
       const all = ids();
-      assert(all.has(String(older.id)) && all.has(String(newer.id)), 'Missing child notes');
       assert(all.has('tag:' + older.id) && all.has('tag:constructor'), 'Missing or colliding tag nodes');
       api.setPref('graphView.minYear', '2024');
       await addon.api.refreshGraphView!();
+      await waitFor(() => !ids().has(String(older.id)), 'The parent year did not filter the older note', 50);
       const filtered = ids();
       assert(!filtered.has(String(older.id)) && filtered.has(String(newer.id)) && filtered.has('tag:' + older.id),
         'Filtering by parent year lost the newer note or its tag');
     } finally {
-      api.setPref('graphView.mode', mode);
       api.setPref('graphView.minYear', year);
       api.setPref('graphView.scope', scope);
-      await addon.api.refreshGraphView!();
+      showMode(mode);
     }
   });
   await check('Manual genealogy supports add, delete and undo in the native panel', async () => {

@@ -2,12 +2,12 @@ import { getString,getErrorMessage } from "../../utils/locale.ts";
 import type { GraphData } from '../../../core/models.ts';
 import { setPref } from "../../utils/prefs.ts";
 import { getPref } from "../../utils/prefs.ts";
-import { requireItemsView } from "../../utils/zoteroPane.ts";
+import { replaceOwnedProperty } from "../../utils/ownedResource.ts";
 import { spReadGraphTheme } from "../../../app/graphTheme.ts";
 import { config } from "../../config.ts";
 import { spFilterGraph,spGraphLabel,spSharedGraph } from "../../../core/graph.ts";
-import { getFirstSelectedCollection,getFirstSelectedLibraryID } from "../../utils/zoteroSelection.ts";
-import { spBuildGraphControls,spMakeGraphResizable } from "../../../app/graphControls.ts";
+import { getFirstSelectedCollection,getFirstSelectedLibraryID,selectionValues } from "../../utils/zoteroSelection.ts";
+import { spBuildGraphControls,spInitialGraphMode,spMakeGraphResizable } from "../../../app/graphControls.ts";
 import { spElement } from "../../../app/ui.ts";
 import { spGetCitationGraph } from "../../../app/citations.ts";
 import { spPromptEmptyCitationGraph } from "../../../app/citationPrompts.ts";
@@ -50,6 +50,11 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
     declare libraryView: _ZoteroTypes.LibraryView | undefined;
     private owner?: Window;
     private get ownerWindow() { return this.owner ?? window; }
+    /** The item list this graph belongs to. ZoteroPane.getSelectedItems() and getSortedItems() answer for the selected
+     *  tab instead, which may be a reader. */
+    get itemsView() { return (this.libraryView ?? ZoteroPane).itemsView || undefined; }
+    /** The libraries selected in the left pane, whose items can be listed together. */
+    get libraryIDs(): number[] { return selectionValues(this.libraryView?.collectionsView ?? ZoteroPane, "getSelectedLibraryIDs"); }
     private static readonly openViews = new Set<GraphView>();
     private static async refreshAll() {
       await Promise.all([...GraphView.openViews].map(view => view.refreshGraphView()));
@@ -86,8 +91,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       };
       if (getPref("function.citationGraph.enable") === false) delete this.modeFunction.citations;
       if (getPref("function.genealogy.enable") !== false) this.modeFunction.genealogy = () => this.getGenealogyGraph?.() || { nodes: {} };
-      this.mode = getPref("graphView.mode") || "citations";
-      if (!this.modeFunction[this.mode]) this.mode = Object.keys(this.modeFunction)[0];
+      this.mode = spInitialGraphMode(Object.keys(this.modeFunction))!;
       this.ownerWindow.addEventListener("unload", this.onUnload, {
         once: true
       });
@@ -229,6 +233,11 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
               container.style.display = "flex";
               setPref(`graphView.enable`, true);
               const firstOpen = !this.rendererReady;
+              // With a default view the graph always opens in it. Otherwise it keeps the view last used in this tab.
+              if (firstOpen || getPref("graphView.defaultMode") !== "last") {
+                this.mode = "";
+                this.syncControls();
+              }
               await this.ensureRenderer();
               if (!firstOpen) await this.refreshGraphView();
               await this.promptForCitationRelations();
@@ -264,7 +273,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       const mode = this.mode;
       if (!mode) return { nodes: {} };
       // The trash also lists deleted collections and searches, which have none of the item methods.
-      const items = (this.libraryView?.itemsView ?? ZoteroPane).getSortedItems().filter(item => item instanceof Zotero.Item);
+      const items = this.itemsView!.getSortedItems().filter(item => item instanceof Zotero.Item);
       const collection = getFirstSelectedCollection(this.libraryView?.collectionsView);
       const context = `${mode}:${getFirstSelectedLibraryID(this.libraryView?.collectionsView)}:${collection?.key || "library"}`;
       if (mode === "genealogy") {
@@ -278,7 +287,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
         minYear: getPref("graphView.minYear") || "", maxYear: getPref("graphView.maxYear") || "",
         hideIsolated: Boolean(getPref("graphView.hideIsolated"))
       };
-      const selected = (this.libraryView?.itemsView ?? ZoteroPane).getSelectedItems();
+      const selected = this.itemsView!.getSelectedItems();
       const seeds = mode === "note" && options.scope === "selected"
         ? selected.flatMap(item => item.isRegularItem?.() ? item.getNotes() : [item.id])
         : selected.map(item => item.id);
@@ -341,10 +350,11 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       for (const note of notes) {
         const links: Record<string, boolean> = {};
         nodes[note.id] = { links, type: "item" };
-        for (const [, key] of note.getNote().matchAll(/zotero:\/\/note\/u\/(\w+)/g)) {
-          if (key === note.key) continue;
-          const target = Zotero.Items.getByLibraryAndKey(note.libraryID, key);
-          if (target && !target.deleted && ids.has(target.id)) links[target.id] = true;
+        // Better Notes names the library of a link: u for My Library, the group ID for a group.
+        for (const [, library, key] of note.getNote().matchAll(/zotero:\/\/note\/(u|\d+)\/(\w+)/g)) {
+          const libraryID = library === "u" ? Zotero.Libraries.userLibraryID : Zotero.Groups.getLibraryIDFromGroupID(Number(library));
+          const target = libraryID && Zotero.Items.getByLibraryAndKey(libraryID, key);
+          if (target && target.id !== note.id && !target.deleted && ids.has(target.id)) links[target.id] = true;
         }
         for (const { tag } of note.getTags()) {
           const tagNode = nodes[`tag:${tag}`] ??= { links: {}, type: "tag", label: tag };
@@ -425,8 +435,20 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
         if (this.mode !== "genealogy") await this.refreshGraphView(true);
       }, 0);
     }
+    /** Zotero's item table takes every key pressed inside it as its own: digits toggle colored tags, Enter opens the
+     *  selected items, arrows and letters move the selection. The graph sits inside that table, so only the table's
+     *  handlers are kept from its keys; shortcuts on the document and window still receive them. */
+    keepKeysFromItemTable(itemsView) {
+      for (const handler of ["handleKeyDown", "handleKeyUp"]) {
+        const original = itemsView[handler];
+        this.cleanups.push(replaceOwnedProperty(itemsView, handler, event =>
+          this.container.contains(event.target) ? false : original.call(itemsView, event)));
+      }
+      // The table only takes over its handlers when it renders.
+      itemsView.forceUpdate();
+    }
     async initIFrame(frame) {
-      while (this.active && (!frame.contentWindow.renderer || !(this.libraryView?.itemsView ?? ZoteroPane.itemsView) || !(this.libraryView?.itemsView ?? requireItemsView()).onSelect)) {
+      while (this.active && (!frame.contentWindow.renderer || !this.itemsView?.onSelect)) {
         await Zotero.Promise.delay(100);
       }
       if (!this.active) {
@@ -434,20 +456,26 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       }
       const renderer = this.renderer = frame.contentWindow.renderer;
       this.renderer.containerEl.style.height = "100%";
-      const selection = (this.libraryView?.itemsView ?? requireItemsView()).onSelect;
+      const itemsView = this.itemsView!;
+      this.keepKeysFromItemTable(itemsView);
+      const { onSelect: selection, onRefresh: rows } = itemsView;
       const onSelect = this._onSelectHandler = () => this.queueSelectionRefresh();
+      // With nothing selected, a quick search or tag filter changes the listed items without a select event.
+      const onRefresh = () => { if (getPref("graphView.scope") === "all") this.queueSelectionRefresh(); };
       selection.addListener(onSelect);
+      rows.addListener(onRefresh);
       this.cleanups.push(() => {
         selection.removeListener(onSelect);
+        rows.removeListener(onRefresh);
         this._onSelectHandler = null;
       });
       const onNodeClick = (e, id, type) => {
         ztoolkit.log(e, id, type);
         if (type == "item") {
           if (e.ctrlKey || e.metaKey) {
-            (this.libraryView?.itemsView ?? requireItemsView()).selectItems((this.libraryView?.itemsView ?? ZoteroPane).getSelectedItems(true).concat([Number(id)]));
+            itemsView.selectItems(itemsView.getSelectedItems(true).concat([Number(id)]));
           } else {
-            (this.libraryView?.itemsView ?? requireItemsView()).selectItem(Number(id));
+            itemsView.selectItem(Number(id));
           }
         } else if (type == "person") {
           this.showGenealogyPerson?.(id);
@@ -460,7 +488,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
           const ids = Object.keys(graph.nodes[id].links).filter(linkedId => {
             return graph.nodes[linkedId].type == "item";
           });
-          (this.libraryView?.itemsView ?? requireItemsView()).selectItems(ids.map(Number));
+          itemsView.selectItems(ids.map(Number));
         }
       };
       renderer.onNodeClick = onNodeClick;

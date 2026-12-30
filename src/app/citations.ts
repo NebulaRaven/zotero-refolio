@@ -59,19 +59,40 @@ export async function spCitationLibraryItems(libraryID: number) {
   return (await Zotero.Items.getAll(libraryID, true, false)).filter(item => item.isRegularItem() && !item.deleted);
 }
 
-function citationKeys(items: Zotero.Item[], data: LocalStorage, kind: "manual" | "ignored") {
-  const keys = new Map<string, string[]>();
-  for (const item of items) {
-    const targets = data.cache[`${kind}:${item.libraryID}`]?.[item.key];
-    if (Array.isArray(targets)) keys.set(`${item.libraryID}/${item.key}`, targets);
-  }
-  return keys;
+/** The keys whose stored records belong to an item: its own and those of the duplicates merged into it. */
+function recordKeys(item: Zotero.Item) {
+  return [item.key, ...item.getRelationsByPredicate(Zotero.Relations.replacedItemPredicate).flatMap(uri => {
+    const merged = Zotero.URI.getURIItemLibraryKey(uri);
+    return merged && merged.key && merged.libraryID === item.libraryID ? [merged.key] : [];
+  })];
+}
+
+/** The stored targets of each item, under the keys the items have now. */
+function citationRecords(items: Zotero.Item[], data: LocalStorage) {
+  const keys = items.filter(({ libraryID }) => data.cache[`manual:${libraryID}`] || data.cache[`ignored:${libraryID}`])
+    .map(item => [item, recordKeys(item)] as const);
+  const current = new Map(keys.flatMap(([item, stored]) => stored.map(key => [`${item.libraryID}/${key}`, item.key])));
+  const read = (kind: "manual" | "ignored") => {
+    const records = new Map<string, string[]>();
+    for (const [item, stored] of keys) {
+      const targets = new Set<string>();
+      for (const key of stored) {
+        const recorded = data.cache[`${kind}:${item.libraryID}`]?.[key];
+        if (Array.isArray(recorded)) for (const target of recorded) targets.add(current.get(`${item.libraryID}/${target}`) ?? target);
+      }
+      // Two papers citing each other may have been merged into one.
+      targets.delete(item.key);
+      if (targets.size) records.set(`${item.libraryID}/${item.key}`, [...targets]);
+    }
+    return records;
+  };
+  return { manual: read("manual"), ignored: read("ignored") };
 }
 
 export async function spGetCitationGraph(items: Zotero.Item[], references?: Map<string, string[]>) {
   references ??= await spGetCitationReferences();
-  const data = await citationStorage();
-  return spCitationGraph(items, references, citationKeys(items, data, "manual"), citationKeys(items, data, "ignored"));
+  const { manual, ignored } = citationRecords(items, await citationStorage());
+  return spCitationGraph(items, references, manual, ignored);
 }
 
 export async function spGetCitationSources(items: Zotero.Item[]) {
@@ -87,8 +108,9 @@ export async function spGetCitationSources(items: Zotero.Item[]) {
   for (const edge of spCitationGraph(items, references).citationEdges) mark(Number(edge.source), Number(edge.target), "crossref");
   // Keep exclusions manageable even if Crossref later stops returning that match.
   const byKey = new Map(items.map(item => [`${item.libraryID}/${item.key}`, item.id]));
+  const stored = citationRecords(items, data);
   for (const kind of ["manual", "ignored"] as const) {
-    for (const [key, targets] of citationKeys(items, data, kind)) {
+    for (const [key, targets] of stored[kind]) {
       const library = key.split("/")[0];
       for (const target of targets) {
         const id = byKey.get(`${library}/${target}`);
@@ -167,6 +189,12 @@ export function spObserveCitationUpdate(listener: UpdateListener) {
   return () => { updateListeners.delete(listener); };
 }
 
+/** The given libraries with an unfinished update to resume. */
+export async function spUnfinishedCitationLibraries(libraryIDs: number[]) {
+  const { cache } = await citationStorage();
+  return libraryIDs.filter(id => cache.updates?.[String(id)]);
+}
+
 export function spCancelCitationUpdate() {
   running?.controller.abort();
 }
@@ -208,6 +236,7 @@ function waitingScopes(scope: CitationCheckpoint | undefined, requested: Map<str
   return { items, completed: scope.completed.filter(doi => !pending.has(doi)), earlier };
 }
 
+/** Resolves to "paused" when the user or a shutdown stopped the lookup, and to false when there was nothing to do or no consent. */
 export function spFetchCitationRelations(options: CitationRequest = {}) {
   const libraryID = options.libraryID ?? getFirstSelectedLibraryID();
   return enqueue(async () => {
@@ -308,7 +337,7 @@ export function spFetchCitationRelations(options: CitationRequest = {}) {
         new ztoolkit.ProgressWindow(getString("ui-mode-citations"), { closeTime: 8000 })
           .createLine({ text: getString("ui-citations-paused", { args: { count: completed.size } }) }).show();
       }
-      return false;
+      return "paused" as const;
     };
     try {
       for (const listener of updateListeners) listener(true, library.name);
@@ -398,17 +427,26 @@ export function spEditCitation(sourceID: number, targetID: number, action: Citat
     if (!addon.data.alive) return false;
     if (data.loadError) throw data.loadError;
     const writes: CitationWrite[] = [];
+    // A record made before a merge still names the merged duplicate, on either side.
+    const recorded = (kind: "manual" | "ignored", from: Zotero.Item, to: Zotero.Item) => {
+      const targets = recordKeys(to);
+      return recordKeys(from).filter(key => data.cache[`${kind}:${from.libraryID}`]?.[key]?.some((target: string) => targets.includes(target)));
+    };
     const update = (kind: "manual" | "ignored", from: Zotero.Item, to: Zotero.Item, include: boolean) => {
       const key = `${kind}:${from.libraryID}`;
-      const targets = new Set<string>(data.cache[key]?.[from.key] || []);
-      if (targets.has(to.key) === include) return;
-      if (include) targets.add(to.key);
-      else targets.delete(to.key);
-      writes.push({ item: { key }, key: from.key, value: [...targets] });
+      const existing = recorded(kind, from, to);
+      if (include) {
+        if (!existing.length) writes.push({ item: { key }, key: from.key, value: [...data.cache[key]?.[from.key] ?? [], to.key] });
+        return;
+      }
+      const targets = recordKeys(to);
+      for (const source of existing) {
+        writes.push({ item: { key }, key: source, value: data.cache[key][source].filter((target: string) => !targets.includes(target)) });
+      }
     };
     // Zotero's native pair is undirected and may predate Refolio. Never remove it when editing a direction.
     if (action === "reverse") {
-      if (!data.cache[`manual:${source.libraryID}`]?.[source.key]?.includes(target.key)) throw new Error("ui-error-citations-manual-missing");
+      if (!recorded("manual", source, target).length) throw new Error("ui-error-citations-manual-missing");
       update("manual", target, source, true);
     }
     if (action === "ignore" || action === "restore") update("ignored", source, target, action === "ignore");

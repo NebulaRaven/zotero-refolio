@@ -7,6 +7,8 @@ import { spCitationGraph, spNormalizeDOI, SPCitationClient } from '../src/core/g
 
 function paper(id: number, doi = `10.1000/${id}`, libraryID = 1) {
   return { id, key: `KEY${id}`, libraryID, doi, relatedItems: [] as string[], saved: [] as unknown[], deleted: false,
+    // The items merged into this one, as Zotero records them.
+    replaces: [] as string[], getRelationsByPredicate(predicate) { return predicate === 'dc:replaces' ? this.replaces : []; },
     getField(name: string) { return name === 'DOI' ? this.doi : `Paper ${id}`; },
     getDisplayTitle() { return `Paper ${id}`; }, isRegularItem: () => true, isEditable: () => true,
     addRelatedItem(item) { this.relatedItems.push(item.key); },
@@ -52,6 +54,8 @@ async function fixture(items = [paper(1), paper(2)], disk: Record<string, any> =
       Items: { getAll: async library => items.filter(item => item.libraryID === library),
         get: id => items.find(item => item.id === id) ?? false, getAsync: async id => items.find(item => item.id === id) ?? false },
       Libraries: { get: id => ({ id, name: `Library ${id}`, editable: true }) },
+      Relations: { replacedItemPredicate: 'dc:replaces' },
+      URI: { getURIItemLibraryKey: uri => { const [, libraryID, key] = uri.match(/^zotero:\/\/(\d+)\/(\w+)$/) ?? []; return key ? { libraryID: Number(libraryID), key } : false; } },
       DB: { executeTransaction: async operation => { transactions++; await operation(); } },
       Promise: { delay: async () => {} }, logError: error => errors.push(error),
       Notifier: { registerObserver(value) { observer = value; return 'citations'; }, unregisterObserver(id) { assert.equal(id, 'citations'); unregistered++; } },
@@ -306,7 +310,7 @@ test('shutdown cancels an in-flight lookup, releases storage and makes queued wo
   f.context.addon.data.alive = false;
   const stopped = f.context.spShutdownCitations();
   complete({ response: { status: 'ok', message: { reference: [] } } });
-  assert.equal(await pending, false); assert.equal(await queued, false); await stopped;
+  assert.equal(await pending, 'paused'); assert.equal(await queued, false); await stopped;
   assert.equal(f.transactions, 0); assert.equal(f.disposed, 1); assert.deepEqual(f.disk, {});
 });
 
@@ -385,7 +389,7 @@ test('pausing or shutting down while the database is busy defers cached and fetc
     if (shutdown) f.context.addon.data.alive = false;
     const stopping = shutdown ? f.context.spShutdownCitations() : f.context.spCancelCitationUpdate();
     transaction.release();
-    assert.equal(await updating, false);
+    assert.equal(await updating, 'paused');
     await stopping;
     assert.deepEqual(f.items.map(item => item.relatedItems), [[], []]);
     assert.deepEqual(f.items.map(item => item.saved.length), [0, 0]);
@@ -502,7 +506,7 @@ test('pause cancels HTTP, persists completed batches and resumes by stable key a
   await ready;
   assert.equal(Object.keys(f.disk.references).length, 25);
   f.context.spCancelCitationUpdate();
-  assert.equal(await query, false);
+  assert.equal(await query, 'paused');
   stop();
   assert.equal(cancelled, true);
   assert.deepEqual(active, [false, true, false]);
@@ -549,6 +553,45 @@ test('manual direction and persistent Crossref exclusions are independent and pr
   await assert.rejects(later.context.spEditCitation(1, 4, 'ignore'), /ui-error-citation-select-two/);
 });
 
+test('manual citations and exclusions follow papers merged into another, on either side', async () => {
+  const disk = { 'manual:1': { OLD1: ['KEY2'], KEY3: ['OLD1', 'KEY2'], KEY1: ['OLD1'] }, 'ignored:1': { KEY4: ['OLD2'] },
+    references: { '10.1000/4': { at: 0, references: ['10.1000/2'] } } };
+  const items = [paper(1), paper(2), paper(3), paper(4)];
+  // A relation can also name an item of another library or one Zotero cannot resolve.
+  items[0].replaces = ['zotero://1/OLD1', 'zotero://2/KEY3', 'unknown'];
+  items[1].replaces = ['zotero://1/OLD2'];
+  const f = await fixture(items, structuredClone(disk));
+  const edges = [{ source: 1, target: 2 }, { source: 3, target: 1 }, { source: 3, target: 2 }];
+  assert.deepEqual(structuredClone((await f.context.spGetCitationGraph(items)).citationEdges), edges);
+  assert.deepEqual(structuredClone(await f.context.spGetCitationSources(items)), [
+    { source: 4, target: 2, manual: false, crossref: true, ignored: true },
+    ...edges.map(edge => ({ ...edge, manual: true, crossref: false, ignored: false }))]);
+  // Undoing a merge gives both papers their own records back, so nothing is rewritten by reading.
+  assert.deepEqual(f.disk, disk);
+});
+
+test('citations recorded before a merge can be reversed, removed, ignored and restored', async () => {
+  const items = [paper(1), paper(2), paper(3)];
+  items[0].replaces = ['zotero://1/OLD1']; items[1].replaces = ['zotero://1/OLD2'];
+  const f = await fixture(items, { 'manual:1': { OLD1: ['OLD2', 'KEY3'], KEY1: ['KEY2'] }, 'ignored:1': { KEY1: ['OLD2'], OLD1: ['KEY2'] } });
+  const flags = async () => structuredClone(await f.context.spGetCitationSources(items)).map(({ source, target, manual, ignored }) => [source, target, manual, ignored]);
+  assert.deepEqual(await flags(), [[1, 2, true, true], [1, 3, true, false]]);
+  await f.context.spEditCitation(1, 2, 'ignore');
+  assert.deepEqual(f.disk['ignored:1'], { KEY1: ['OLD2'], OLD1: ['KEY2'] }, 'An exclusion that is already recorded is not repeated');
+  await f.context.spEditCitation(1, 2, 'restore');
+  assert.deepEqual(f.disk['ignored:1'], { KEY1: [], OLD1: [] });
+  await f.context.spEditCitation(1, 2, 'reverse');
+  assert.deepEqual(f.disk['manual:1'], { OLD1: ['KEY3'], KEY1: [], KEY2: ['KEY1'] });
+  await f.context.spEditCitation(1, 3, 'remove');
+  assert.deepEqual(await flags(), [[2, 1, true, false]]);
+});
+
+test('only libraries with an unfinished update are offered for resuming', async () => {
+  const f = await fixture(undefined, { updates: { 7: { items: [], completed: [] } } });
+  assert.deepEqual([...await f.context.spUnfinishedCitationLibraries([1, 7])], [7]);
+  assert.deepEqual([...await (await fixture()).context.spUnfinishedCitationLibraries([1, 7])], []);
+});
+
 test('unreadable citation storage prevents native writes as well as network requests', async () => {
   const f = await fixture();
   f.context.LocalStorage = class extends f.context.LocalStorage { loadError = new Error('unreadable'); };
@@ -565,7 +608,7 @@ test('a paused automatic addition resumes without replacing an earlier manual sc
   await f.context.spPromptEmptyCitationGraph(1, () => true);
   assert.equal(f.requests.length, 0);
   const stop = f.context.spObserveCitationUpdate(active => { if (active) f.context.spCancelCitationUpdate(); });
-  assert.equal(await f.context.spFetchCitationRelations({ reason: 'added', itemIDs: [3] }), false);
+  assert.equal(await f.context.spFetchCitationRelations({ reason: 'added', itemIDs: [3] }), 'paused');
   stop();
   const later = await fixture(f.items, disk);
   later.context.Services.prompt.confirm = () => true;

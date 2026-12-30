@@ -26,6 +26,7 @@ pref("extensions.zotero.stylepersonal.function.graphView.enable", true);
 pref("extensions.zotero.stylepersonal.graphView.enable", false);
 pref("extensions.zotero.stylepersonal.graphView.height", "400px");
 pref("extensions.zotero.stylepersonal.graphView.mode", "citations");
+pref("extensions.zotero.stylepersonal.graphView.defaultMode", "last");
 pref("extensions.zotero.stylepersonal.graphView.modes.citations", true);
 pref("extensions.zotero.stylepersonal.graphView.modes.note", true);
 pref("extensions.zotero.stylepersonal.graphView.modes.author", true);
