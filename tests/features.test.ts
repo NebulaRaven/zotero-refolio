@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
+import { KeyModifier } from 'zotero-plugin-toolkit';
 import { spFilterGraph, spSharedGraph } from '../src/core/graph.ts';
 import { spNormalizeJournalName, spPublicationNames, spJournalQuery } from '../src/core/journals.ts';
 import { spManualRankRecord, spReadManualRanks, spSaveManualRankRecord, spEffectiveRanks, spValidateManualRank, spJournalQuartile } from '../src/core/manualRanks.ts';
@@ -325,9 +326,15 @@ test('reader recording and formerly unconditional tools follow their own switche
   vm.runInNewContext(await script(new URL('../src/upstream/app/mainWindowFeatures.ts', import.meta.url)), context);
   const features = [...context.createImmediateFeatures(), ...context.createStandardFeatures(), ...context.createFinalFeatures()];
   assert.equal(features.find(f => f.id === 'reading-time-recorder').isEnabled(), true);
-  for (const [id, key] of [['tab-menu', 'tabMenu'], ['commands', 'commands'], ['fulltext-translate', 'fulltextTranslate']]) {
+  for (const [id, key] of [['tab-menu', 'tabMenu'], ['fulltext-translate', 'fulltextTranslate']]) {
     const feature = features.find(f => f.id === id); prefs[`function.${key}.enable`] = false; assert.equal(feature.isEnabled(), false);
     prefs[`function.${key}.enable`] = true; assert.equal(feature.isEnabled(), true);
+  }
+  // Every window needs the command palette for its own commands and for full-text translation.
+  const palette = features.find(f => f.id === 'commands');
+  for (const [commands, translate] of [[true, false], [false, true], [false, false]]) {
+    Object.assign(prefs, { 'function.commands.enable': commands, 'function.fulltextTranslate.enable': translate });
+    assert.equal(palette.isEnabled(), commands || translate);
   }
 });
 test('stopping the reading-time recorder waits for its last save', async () => {
@@ -349,7 +356,7 @@ test('stopping the reading-time recorder waits for its last save', async () => {
 test('master disable leaves settings available without starting library or reader features', async () => {
   const started: string[] = [];
   class Runtime { async start(feature) { started.push(feature.id); } async startAll() { assert.fail('Must not start disabled features'); } }
-  const ctx: vm.Context = { getPref: key => key === 'enable' ? false : undefined, addon: { data: { alive: true } }, FeatureRuntime: Runtime };
+  const ctx: vm.Context = { getPref: key => key === 'enable' ? false : undefined, addon: { data: { alive: true, locale: {} } }, FeatureRuntime: Runtime };
   vm.runInNewContext(await script(new URL('../src/app/hooks.ts', import.meta.url)), ctx);
   await ctx.onMainWindowLoad({}); assert.deepEqual(started, ['settings-panel']);
 });
@@ -386,4 +393,42 @@ test('retired settings have no readers left in the source', async () => {
     if (column) assert.ok(!new RegExp(`\\$\\{\\w+\\}Column\\.${column[1]}\\b`).test(text), key);
   }
   assert.ok(!/isEnabel\(["'`]Recent|enabled\(["'`]Recent|function\.Recent/.test(text));
+});
+test('shortcuts match with or without spaces around the plus sign, and an empty one is switched off', async () => {
+  const callbacks = new Set<(event: object, options: object) => Promise<void>>();
+  let stored: string | undefined, fired = 0;
+  const context: vm.Context = { getPref: () => stored, KeyModifier,
+    ztoolkit: { log() {}, Keyboard: { register: callback => callbacks.add(callback), unregister: callback => callbacks.delete(callback) } } };
+  vm.runInNewContext(await script(new URL('../src/upstream/utils/base.ts', import.meta.url), 'registerShortcut'), context);
+  Object.assign(globalThis, { Zotero: { isMac: false } });
+  const press = async (key: string, modifiers = {}) => {
+    const keyboard = new KeyModifier({ key, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, ...modifiers } as KeyboardEvent);
+    for (const callback of callbacks) await callback({}, { keyboard });
+    return fired;
+  };
+  for (const [value, key, modifiers] of [
+    ['Ctrl + T', 't', { ctrlKey: true }], ['Ctrl+T', 't', { ctrlKey: true }], ['ctrl+shift + y', 'Y', { ctrlKey: true, shiftKey: true }],
+    ['Ctrl + +', '+', { ctrlKey: true }], ['Ctrl++', '+', { ctrlKey: true }], ['Ctrl + ,', ',', { ctrlKey: true }], ['T', 't', {}]
+  ] as const) {
+    stored = value; fired = 0;
+    const stop = context.registerShortcut('addTags.shortcut', () => { fired++; });
+    assert.equal(await press('x', modifiers), 0, value);
+    assert.equal(await press(key, modifiers), 1, value);
+    stop(); assert.equal(callbacks.size, 0);
+  }
+  // Those without a key would match every release of their modifiers.
+  for (const value of ['', ' ', undefined, 'Ctrl', 'Ctrl + ', 'Ctrl +  ', 'Shift + Alt']) {
+    stored = value;
+    const stop = context.registerShortcut('addTags.shortcut', assert.fail);
+    assert.equal(callbacks.size, 0); stop();
+  }
+});
+test('recording a shortcut waits for a key other than a modifier or the space bar', async () => {
+  const context: vm.Context = { ztoolkit: { log() {} }, window: { setTimeout: (fn: () => void) => fn() } };
+  vm.runInNewContext(await script(new URL('../src/upstream/utils/base.ts', import.meta.url), 'listenShortcut'), context);
+  let keydown!: (event: object) => void; const recorded: string[] = [];
+  const input = { value: 'Ctrl + 1', addEventListener: (_type: string, listener: typeof keydown) => { keydown = listener; } };
+  context.listenShortcut(input, (value: string) => recorded.push(value));
+  for (const key of ['Control', ' ', 'Shift', 'g']) keydown({ key, ctrlKey: true, preventDefault() {}, stopPropagation() {} });
+  assert.deepEqual(recorded, ['Ctrl + G']); assert.equal(input.value, 'Ctrl + G');
 });

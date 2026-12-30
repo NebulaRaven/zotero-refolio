@@ -76,6 +76,84 @@ test('a collapsed graph creates no renderer and concurrent opening shares one in
   ready.resolve(); await first;
 });
 
+test('windows restored while Zotero is still loading start their features once preferences and labels are ready', async () => {
+  const uiReady = deferred<void>(), started: unknown[] = [], order: string[] = [];
+  const data: { alive: boolean; locale?: object } = { alive: true };
+  const window = (loaded: boolean) => ({ ZoteroPane: { loaded } });
+  const first = window(true), second = window(true), opening = window(false);
+  const ctx = await load({ addon: { data }, spRetiredPreferences: [], getPref: key => key === 'enable' ? false : undefined,
+    FeatureRuntime: class { constructor({ window }) { started.push(window); order.push('window'); } async start() {} },
+    restoreMissingDefaultPreferences: async () => { order.push('preferences'); }, initLocale() { data.locale = {}; order.push('labels'); },
+    registerPrefs: async () => { order.push('pane'); },
+    Zotero: { uiReadyPromise: uiReady.promise, getMainWindows: () => [first, second, opening] } }, 'app/hooks.ts');
+  const starting = ctx.onStartup();
+  await ctx.onMainWindowLoad(second); assert.deepEqual(started, []);
+  uiReady.resolve(); await starting;
+  assert.deepEqual(order, ['preferences', 'labels', 'pane', 'window', 'window']);
+  assert.ok(started[0] === first && started[1] === second);
+  opening.ZoteroPane.loaded = true; await ctx.onMainWindowLoad(opening);
+  assert.equal(started.length, 3); assert.equal(started[2], opening);
+});
+
+test('a plugin disabled while Zotero is still loading registers nothing afterwards', async () => {
+  const uiReady = deferred<void>(), data = { alive: true };
+  const ctx = await load({ addon: { data }, restoreMissingDefaultPreferences: assert.fail, initLocale: assert.fail, registerPrefs: assert.fail,
+    spRegisterCitationUpdates: assert.fail, Zotero: { uiReadyPromise: uiReady.promise, getMainWindows: assert.fail } }, 'app/hooks.ts');
+  const starting = ctx.onStartup();
+  data.alive = false; uiReady.resolve(); await starting;
+});
+
+/** The bootstrap script with a host that, like Zotero, keeps one scope, does not wait for shutdown before enabling again and adds and removes the labels itself. */
+async function bootstrapFixture() {
+  const ADDON_DISABLE = 4, APP_SHUTDOWN = 2;
+  const events: string[] = [], stops: Array<ReturnType<typeof deferred<void>>> = []; let instances = 0, handles = 0;
+  const Zotero: { StylePersonal?: { id: number; hooks: object } } = {};
+  const ctx = await load({ ADDON_DISABLE, Zotero, ChromeUtils: { importESModule: () => ({ AddonManager: { getAddonByID: async () => null } }) },
+    Components: { interfaces: {}, classes: { '@mozilla.org/addons/addon-manager-startup;1': { getService: () => ({ registerChrome() {
+      const id = ++handles; events.push(`chrome ${id}`); return { destruct: () => { events.push(`release chrome ${id}`); } };
+    } }) } } },
+    Services: { io: { newURI: String }, scriptloader: { loadSubScript() {
+      if (Zotero.StylePersonal) return;
+      const id = ++instances;
+      Zotero.StylePersonal = { id, hooks: { onStartup: async () => { events.push(`start ${id}`); }, onShutdown: async () => {
+        const done = deferred<void>(); stops.push(done); await done.promise; events.push(`stop ${id}`); delete Zotero.StylePersonal;
+      } } };
+    } } } }, 'bootstrap.ts');
+  return { Zotero, events, stops, quit: () => ctx.shutdown({}, APP_SHUTDOWN),
+    enable: () => { events.push('add labels'); return ctx.startup({ rootURI: 'test/' }, 3); },
+    disable: async () => { await ctx.shutdown({}, ADDON_DISABLE); events.push('remove labels'); } };
+}
+
+test('enabling the plugin again waits for its last shutdown and keeps the new instance', async () => {
+  const { Zotero, events, stops, enable, disable } = await bootstrapFixture();
+  await enable();
+  const stopping = disable(); await new Promise(resolve => setImmediate(resolve));
+  const enabling = enable(); await new Promise(resolve => setImmediate(resolve));
+  stops[0].resolve(); await Promise.all([stopping, enabling]);
+  // Labels removed after they were added again would be missing from the new instance.
+  assert.deepEqual(events, ['add labels', 'chrome 1', 'start 1', 'remove labels', 'add labels', 'stop 1', 'release chrome 1', 'chrome 2', 'start 2']);
+  assert.equal(Zotero.StylePersonal?.id, 2);
+});
+
+test('quitting waits until the plugin has saved and stopped', async () => {
+  const { stops, enable, quit } = await bootstrapFixture();
+  await enable(); let finished = false;
+  const quitting = quit().then(() => { finished = true; });
+  await new Promise(resolve => setImmediate(resolve)); assert.equal(finished, false);
+  stops[0].resolve(); await quitting; assert.equal(finished, true);
+});
+
+test('a plugin disabled again before it could restart stays off', async () => {
+  const { Zotero, events, stops, enable, disable } = await bootstrapFixture();
+  await enable();
+  const pending = [disable(), enable(), disable()];
+  await new Promise(resolve => setImmediate(resolve));
+  stops[0].resolve(); await Promise.all(pending);
+  assert.equal(Zotero.StylePersonal, undefined); assert.equal(stops.length, 1);
+  assert.deepEqual(events.filter(event => !event.includes('labels')), ['chrome 1', 'start 1', 'stop 1', 'release chrome 1']);
+  await enable(); assert.equal(Zotero.StylePersonal!.id, 2);
+});
+
 test('shared hooks install once, restore on the last release and capture new host hooks on reload', async () => {
   const clock = timers(); let filters = 0, menus = 0;
   let receivedOptions;
@@ -101,12 +179,53 @@ test('shared hooks install once, restore on the last release and capture new hos
 
 test('notifier callbacks queued before unregister do no work after cleanup', async () => {
   let observer, notified = 0, removed = 0;
-  const ctx = await load({ window: { addEventListener() {}, removeEventListener() {} }, addon: { data: { alive: true } },
+  const ctx = await load({ addon: { data: { alive: true } },
     Zotero: { Notifier: { registerObserver(value) { observer = value; return 1; }, unregisterObserver() { removed++; } } } },
     'upstream/platform/zotero/notifier.ts');
   const stop = ctx.registerNotify(['item'], () => notified++);
   await observer.notify(); stop(); stop(); await observer.notify();
   assert.equal(notified, 1); assert.equal(removed, 1);
+});
+
+test('an observer outlives the window that was active when it was registered', async () => {
+  const window = new EventTarget(), observers = new Map<number, { notify(): Promise<void> }>(); let notified = 0;
+  const ctx = await load({ window, addon: { data: { alive: true } }, Zotero: { Notifier: {
+    registerObserver(value) { observers.set(1, value); return 1; }, unregisterObserver(id) { observers.delete(id); } } } },
+    'upstream/platform/zotero/notifier.ts');
+  const stop = ctx.registerNotify(['tab'], () => notified++);
+  window.dispatchEvent(new Event('unload'));
+  await observers.get(1)?.notify();
+  assert.equal(notified, 1);
+  stop(); assert.equal(observers.size, 0);
+});
+
+test('closing a window keeps the custom style of readers in the other windows', async () => {
+  const styledDocument = () => {
+    const styles = new Map<string, any>();
+    const root = { appendChild(node) { styles.set(node.id, node); node.remove = () => styles.delete(node.id); } };
+    return { styles, documentElement: root, getElementById: id => styles.get(id) ?? null, createElementNS: (_ns, localName) => ({ localName }) };
+  };
+  const observers = new Map<object, { key: string; run(): void }>(), handlers: Function[] = [];
+  const prefs = { 'test.function.styleEditor.enable': true, 'test.styleEditor.value': 'a {}' };
+  const readers = [{ doc: styledDocument() }, { doc: styledDocument() }], windows = [styledDocument(), styledDocument()];
+  const ctx = await load({ config: { addonRef: 'test', addonID: 'test@example.org' }, isEnabel: key => prefs[`test.function.${key}.enable`],
+    getReaderInstances: () => readers, getReaderOuterDocument: reader => reader.doc,
+    ztoolkit: { UI: { createElement: (_doc, _tag, options) => ({ id: options.id }) } },
+    Zotero: { Tags: { getColors: () => new Map() }, CollectionTreeRow: class {},
+      Reader: { registerEventListener: (_type, handler) => handlers.push(handler), unregisterEventListener: (_type, handler) => handlers.splice(handlers.indexOf(handler), 1) },
+      Prefs: { get: key => prefs[key], registerObserver(key, run) { const id = {}; observers.set(id, { key, run }); return id; }, unregisterObserver: id => observers.delete(id) } } },
+    'upstream/platform/zotero/patches.ts', 'upstream/features/workspace/styleElement.ts', 'upstream/features/workspace/style.ts');
+  const custom = document => document.styles.get('test-custom-style')?.textContent;
+  const setStyle = value => { prefs['test.styleEditor.value'] = value; for (const { key, run } of observers.values()) if (key === 'test.styleEditor.value') run(); };
+  const [stopFirst, stopSecond] = windows.map(document => ctx.addStyle(document)); await settle();
+  assert.deepEqual([...readers.map(reader => reader.doc), ...windows].map(custom), ['a {}', 'a {}', 'a {}', 'a {}']);
+  assert.equal(handlers.length, 1);
+  stopFirst(); setStyle('b {}'); await settle();
+  assert.deepEqual([...readers.map(reader => reader.doc), ...windows].map(custom), ['b {}', 'b {}', undefined, 'b {}']);
+  const opened = styledDocument(); handlers[0]({ doc: opened }); assert.equal(custom(opened), 'b {}');
+  stopSecond();
+  assert.deepEqual([...readers.map(reader => reader.doc), ...windows].map(custom), [undefined, undefined, undefined, undefined]);
+  assert.equal(handlers.length, 0); assert.equal(observers.size, 0);
 });
 
 async function storageFixture(write: (text: string) => Promise<unknown>) {

@@ -134,16 +134,30 @@ toolbarbutton.style-pane-button:hover {
   background-color: rgba(0, 0, 0, 0.1);
 }
 
-.tab-bar-inner-container .pinned-tabs {
+/* A lone pinned tab always shows in the pinned area, at a fixed width.
+   Several pinned tabs are laid out by Zotero, which shows them in the pinned
+   area or among the other tabs depending on the space available. */
+.tab-bar-inner-container .pinned-tabs:has(.tab:only-child) {
   display: block !important;
 }
 
-.tab-bar-inner-container .pinned-tabs .tab {
+.tab-bar-inner-container .pinned-tabs .tab:only-child {
   max-width: 200px !important;
   width: 200px;
 }
 
-.tab-bar-inner-container .tabs-wrapper .tabs [data-id="zotero-pane"] {
+.tab-bar-inner-container:has(.pinned-tabs .tab:only-child)
+  .tabs-wrapper
+  .tabs
+  .tab.pinned {
+  display: none !important;
+}
+
+/* Zotero 10 repeats its library tab without marking it as pinned */
+.tab-bar-inner-container:has(.pinned-tabs [data-id="zotero-pane"]:only-child)
+  .tabs-wrapper
+  .tabs
+  [data-id="zotero-pane"] {
   display: none !important;
 }
 

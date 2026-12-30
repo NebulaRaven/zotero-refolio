@@ -1,12 +1,11 @@
-import { requireItemsView } from "../../utils/zoteroPane.ts";
 import { getPref } from "../../utils/prefs.ts";
 import { config } from "../../config.ts";
 import { replaceOwnedProperty } from "../../utils/ownedResource.ts";
-import { getColoredTags } from "../../utils/base.ts";
-import { getString } from "../../utils/locale.ts";
+import { getColoredTags,isEnabel } from "../../utils/base.ts";
+import { getErrorMessage,getString } from "../../utils/locale.ts";
 import { drawOpacityProgress } from "../../utils/draw.ts";
 import { editAnnotationColors } from "../../../app/annotationColors.ts";
-import type { Prompt } from "zotero-plugin-toolkit";
+import { Prompt } from "zotero-plugin-toolkit";
 import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
 
   async function legacyReadingTime(note: Zotero.Item, libraryID: number): Promise<ReadingTimeEntry | undefined> {
@@ -125,10 +124,58 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
       parent.append(text);
     }
   }
-  export async function registerAllCommands() {
+  function csvField(value) {
+    return `"${String(value ?? "").replace(/"/g, '""')}"`;
+  }
+
+  /** `name[/mode]` and `operator` as Zotero's search accepts them; Zotero throws for anything else. */
+  function isSearchCondition(condition: string, operator: string) {
+    const [name] = Zotero.SearchConditions.parseCondition(condition);
+    return Boolean(Zotero.SearchConditions.get(name)?.operators && Zotero.SearchConditions.hasOperator(condition, operator));
+  }
+
+  /**
+   * The command palette of a main window. The toolkit keeps one palette per session, inside the main window that was
+   * active when it was created; the other windows get their own, which also lists the commands kept in that one.
+   */
+  function openPalette(ownerWindow: Window) {
+    const shared = ztoolkit.Prompt.prompt;
+    if (shared.promptNode.ownerDocument === ownerWindow.document) {
+      const ids: string[] = [];
+      return {
+        prompt: shared,
+        register(commands) {
+          ids.push(...commands.map(command => command.id));
+          ztoolkit.Prompt.register(commands);
+        },
+        release: () => ids.forEach(id => ztoolkit.Prompt.unregister(id))
+      };
+    }
+    const prompt = new class extends Prompt {
+      get document() { return ownerWindow.document; }
+    }();
+    const own: Prompt["commands"] = [];
+    let active = true;
+    Object.defineProperty(prompt, "commands", {
+      get: () => active ? [...own, ...shared.commands.filter(command => !own.some(({ id }) => id === command.id))] : []
+    });
+    // An opening palette updates its list only if it already has one.
+    prompt.showCommands(prompt.commands, true);
+    return {
+      prompt,
+      register(commands) {
+        own.push(...commands);
+      },
+      release() {
+        active = false;
+        prompt["ui"].unregisterAll();
+      }
+    };
+  }
+  export async function registerAllCommands(ownerWindow = window) {
+    const { document, ZoteroPane, Zotero_Tabs } = ownerWindow;
     let active = true;
     let searchGeneration = 0;
-    const commandIDs = new Set([`${config.addonRef}-prompt-search`, `${config.addonRef}-prompt-read-progress`, `${config.addonRef}-prompt-migration`, `${config.addonRef}-prompt-tags`, `${config.addonRef}-prompt-annotations`, `${config.addonRef}-prompt-addon-item`, `${config.addonRef}-prompt-prefs-export`, `${config.addonRef}-prompt-annual-summary`]);
     const pendingTimeouts = new Set<number>();
     const pendingAnimationFrames = new Set<number>();
     const pendingTurnResolvers = new Set<() => void>();
@@ -140,11 +187,11 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
         resolve();
       };
       pendingTurnResolvers.add(settle);
-      timer = window.setTimeout(settle, 0);
+      timer = ownerWindow.setTimeout(settle, 0);
       pendingTimeouts.add(timer);
     });
     const scheduleTimeout = (callback, delay) => {
-      const timer = window.setTimeout(() => {
+      const timer = ownerWindow.setTimeout(() => {
         pendingTimeouts.delete(timer);
         if (active) {
           callback();
@@ -154,7 +201,7 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
       return timer;
     };
     const scheduleAnimationFrame = callback => {
-      const frame = window.requestAnimationFrame(timestamp => {
+      const frame = ownerWindow.requestAnimationFrame(timestamp => {
         pendingAnimationFrames.delete(frame);
         if (active) {
           callback(timestamp);
@@ -168,7 +215,7 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
     const clearSuppressedSearch = () => {
       suppressedSearchText = undefined;
       if (suppressionTimer !== undefined) {
-        window.clearTimeout(suppressionTimer);
+        ownerWindow.clearTimeout(suppressionTimer);
         pendingTimeouts.delete(suppressionTimer);
         suppressionTimer = undefined;
       }
@@ -181,9 +228,12 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
         suppressedSearchText = undefined;
       }, 1000);
     };
-    const promptInstance = ztoolkit.Prompt.prompt;
-    const originalShowSuggestions = promptInstance?.showSuggestions;
-    const restorePromptSuggestions = promptInstance && originalShowSuggestions ? replaceOwnedProperty(promptInstance, "showSuggestions", async function (this: Prompt, inputText) {
+    const palette = openPalette(ownerWindow);
+    // Full-text translation starts from the palette too, which stays available without the other commands.
+    if (!isEnabel("commands")) return () => palette.release();
+    const promptInstance = palette.prompt;
+    const originalShowSuggestions = promptInstance["showSuggestions"];
+    const restorePromptSuggestions = replaceOwnedProperty(promptInstance, "showSuggestions", async function (this: Prompt, inputText) {
       if (suppressedSearchText !== undefined) {
         const currentInputText = this.inputNode?.value;
         if (currentInputText !== inputText) {
@@ -196,13 +246,10 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
         clearSuppressedSearch();
       }
       return originalShowSuggestions.call(this, inputText);
-    }) : () => {};
-    ztoolkit.Prompt.register([{
+    });
+    palette.register([{
       id: `${config.addonRef}-prompt-search`,
-      when: () => {
-        const inputNode = document.querySelector<HTMLInputElement>(".prompt-input");
-        return Boolean(inputNode && !inputNode.value.startsWith("> "));
-      },
+      when: () => !promptInstance.inputNode.value.startsWith("> "),
       callback: async prompt => {
         if (!active) {
           return;
@@ -247,7 +294,7 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
             }
             text.split(/\s*(&&|\|\|)\s*/g).forEach(conditinString => {
               const conditions = conditinString.trim().match(/([^\s]+?)\s+([^\s]+?)\s+(.+)/);
-              if (conditions && conditions.length == 4 && operators.indexOf(conditions[2]) != -1) {
+              if (conditions && conditions.length == 4 && operators.indexOf(conditions[2]) != -1 && isSearchCondition(conditions[1], conditions[2])) {
                 hasValidCondition = true;
                 conditionSearch.addCondition("joinMode", joinMode);
                 conditionSearch.addCondition(conditions[1], conditions[2] as _ZoteroTypes.Search.Operator, conditions[3]);
@@ -328,7 +375,14 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
             prompt.promptNode.style.display = "flex";
             prompt.showTip(getString("ui-not-found"));
           }
-        } finally {}
+        } catch (error) {
+          ztoolkit.log("Could not search from the command palette", error);
+          if (isCurrent()) {
+            prompt.exit();
+            prompt.promptNode.style.display = "flex";
+            prompt.showTip(getErrorMessage(error));
+          }
+        }
       }
     }]);
     const getItem = () => {
@@ -344,7 +398,7 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
       const tags = item.getTags().filter(tag => coloredTags.map(colored => colored.tag).indexOf(tag.tag) == -1);
       return [...coloredTags, ...tags];
     };
-    ztoolkit.Prompt.register([{
+    palette.register([{
       id: `${config.addonRef}-prompt-read-progress`,
       name: getString("read-progress-bar"),
       label: "Refolio",
@@ -470,10 +524,59 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
         return false;
       },
       callback: prompt => {
-        const libraryID = 1;
+        const item = getItem();
+        const { libraryID } = item;
+        const library = Zotero.Libraries.get(libraryID);
+        const isReadOnly = !library || !library.editable;
         const container = prompt.createCommandsContainer();
         container.style.fontSize = "1em";
-        const tags = getAllTags(getItem());
+        const tags = getAllTags(item);
+        const rows: Array<{ tag: any; line: any }> = [];
+        /** One change can move, recolor or merge other tags, so every row shows what Zotero has saved. */
+        const showSaved = changedInput => {
+          for (const { tag, line } of rows) {
+            const saved = Zotero.Tags.getColor(libraryID, tag.tag);
+            const values = {
+              name: tag.tag,
+              color: saved ? saved.color : "",
+              position: saved ? saved.position! + 1 : ""
+            };
+            for (const [id, value] of Object.entries(values)) {
+              const input = line.querySelector(`#${id}`);
+              // Another field may already be receiving the next entry.
+              if (input === changedInput || input !== document.activeElement) {
+                input.value = value;
+              }
+            }
+            line.querySelector("#circle").style.backgroundColor = values.color;
+          }
+        };
+        let saving: Promise<void> = Promise.resolve();
+        /** Changes are saved one after another: a renamed tag has to be found under its new name by the next one. */
+        const save = (input, change: () => Promise<unknown>) => {
+          saving = saving.then(async () => {
+            try {
+              await change();
+            } catch (error) {
+              ztoolkit.log("Could not save a tag from the command palette", error);
+              ownerWindow.alert(getErrorMessage(error));
+            }
+            showSaved(input);
+          });
+          return saving;
+        };
+        const rename = async (tag, input) => {
+          const name = input.value.trim().normalize();
+          if (!name || name === tag.tag) {
+            return;
+          }
+          await Zotero.Tags.rename(libraryID, tag.tag, name);
+          tag.tag = name;
+          const merged = rows.findIndex(row => row.tag !== tag && row.tag.tag === name);
+          if (merged >= 0) {
+            rows.splice(merged, 1)[0].line.remove();
+          }
+        };
         const inputStyles = {
           height: "1.5em",
           border: "1px solid #eee",
@@ -485,12 +588,12 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
           const color = Zotero.Tags.getColor(libraryID, tag.tag);
           let position = color ? color.position : undefined;
           position = position == undefined ? undefined : position + 1;
-          const set = row => {
-            const name = row.querySelector("#name").value;
-            const color = row.querySelector("#color").value;
-            const enteredPosition = row.querySelector("#position").value;
-            if (/^#(\w{3}|\w{6})$/i.test(color) && /^\d+$/.test(enteredPosition) && name.length) {
-              Zotero.Tags.setColor(libraryID, name, color, enteredPosition);
+          const setColor = async () => {
+            const color = line.querySelector("#color").value.trim();
+            const enteredPosition = line.querySelector("#position").value.trim();
+            if (/^#([\da-f]{3}|[\da-f]{6})$/i.test(color) && /^\d*$/.test(enteredPosition)) {
+              // Zotero counts positions from 0; without one a tag keeps its place, or goes last if it had no color.
+              await Zotero.Tags.setColor(libraryID, tag.tag, color, enteredPosition ? Math.max(0, Number(enteredPosition) - 1) : undefined);
             }
           };
           const line = ztoolkit.UI.createElement(document, "div", {
@@ -501,6 +604,9 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
               justifyContent: "space-around",
               alignItems: "center",
               width: "100%"
+            },
+            properties: {
+              title: isReadOnly ? getString("ui-error-library-read-only") : undefined
             },
             children: [{
               tag: "span",
@@ -520,13 +626,12 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
                 styles: inputStyles,
                 properties: {
                   value: tag.tag,
-                  placeholder: getString("ui-name")
+                  placeholder: getString("ui-name"),
+                  disabled: isReadOnly
                 },
                 listeners: [{
                   type: "change",
-                  listener: () => {
-                    Zotero.Tags.rename(libraryID, tag.tag, line.querySelector("#name").value);
-                  }
+                  listener: event => save(event.target, () => rename(tag, event.target))
                 }]
               }]
             }, {
@@ -542,19 +647,12 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
                 styles: inputStyles,
                 properties: {
                   value: tag.color || "",
-                  placeholder: getString("ui-color")
+                  placeholder: getString("ui-color"),
+                  disabled: isReadOnly
                 },
                 listeners: [{
                   type: "change",
-                  listener: () => {
-                    ztoolkit.log(line.querySelector("#circle").style.backgroundColor);
-                    line.querySelector("#circle").style.backgroundColor = line.querySelector("#color").value;
-                    ztoolkit.log(line.querySelector("#circle").style.backgroundColor);
-                    if (!/^\d+$/.test(line.querySelector("#position").value)) {
-                      line.querySelector("#position").value = "1";
-                    }
-                    set(line);
-                  }
+                  listener: event => save(event.target, setColor)
                 }]
               }]
             }, {
@@ -565,17 +663,22 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
                 styles: inputStyles,
                 properties: {
                   value: position,
-                  placeholder: getString("ui-position")
+                  placeholder: getString("ui-position"),
+                  disabled: isReadOnly
                 },
                 listeners: [{
                   type: "change",
-                  listener: () => {
-                    set(line);
+                  listener: event => {
+                    // The position of a tag that has no color yet waits for the color.
+                    if (line.querySelector("#color").value.trim()) {
+                      return save(event.target, setColor);
+                    }
                   }
                 }]
               }]
             }]
           });
+          rows.push({ tag, line });
           container.appendChild(line);
         });
       }
@@ -621,46 +724,33 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
       },
       callback: async prompt => {
         const excludeKeys = ["hasAttachment"];
-        const columns = requireItemsView().tree._columns._columns.filter(i => i.hidden == false && excludeKeys.indexOf(i.dataKey) == -1);
+        const columns = ZoteroPane.itemsView!.tree._columns._columns.filter(i => i.hidden == false && excludeKeys.indexOf(i.dataKey) == -1);
         const getCustomKeyCellText = (item, dataKey) => {
           const cache = Zotero.ItemTreeManager._columnManager._optionsCache[dataKey];
           const data = cache.dataProvider(item, dataKey);
           if (cache.renderCell) {
-            const span = cache.renderCell(-1, data, {
-              className: ""
-            });
+            const span = cache.renderCell(-1, data, { ...cache, dataKey, className: "", item }, false, document);
             return [...span.childNodes].map(i => i.textContent).filter(Boolean).join("; ");
           } else {
             return data;
           }
         };
         const items = ZoteroPane.getSelectedItems();
-        const fp = new window.FilePicker();
-        fp.init(window, Zotero.getString("fileInterface.export"), fp.modeSave);
+        const fp = new ownerWindow.FilePicker();
+        fp.init(ownerWindow, Zotero.getString("fileInterface.export"), fp.modeSave);
         fp.defaultString = getString("prompt-export-file-name");
         fp.appendFilters(fp.filterAll);
         const rv = await fp.show();
         if (rv == fp.returnOK || rv == fp.returnReplace) {
           const filepath = fp.file;
-          let csvText = `\uFEFF"Key","${getString("prompt-item-type")}",${columns.map(i => {
-            return JSON.stringify(document.querySelector(`.${i.className.split(" ")[1]}`)?.textContent?.trim());
-          }).join(",")}
-`;
+          const headers = columns.map(i => document.querySelector(`.${i.className.split(" ")[1]}`)?.textContent?.trim());
+          let csvText = `\uFEFF${["Key", getString("prompt-item-type"), ...headers].map(csvField).join(",")}\n`;
           for (const item of items) {
             if (item.isAttachment() || item.isNote()) {
               continue;
             }
-            let lineText = `${item.key},${item.itemType},`;
-            for (const column of columns) {
-              if (column.pluginID) {
-                lineText += JSON.stringify(getCustomKeyCellText(item, column.dataKey));
-              } else {
-                lineText += JSON.stringify(item.getField(column.dataKey));
-              }
-              lineText += ",";
-            }
-            lineText = lineText.replace(/,$/, "");
-            csvText += lineText + "\n";
+            const values = columns.map(column => column.pluginID ? getCustomKeyCellText(item, column.dataKey) : item.getField(column.dataKey));
+            csvText += [item.key, item.itemType, ...values].map(csvField).join(",") + "\n";
           }
           ztoolkit.log(csvText);
           await Zotero.File.putContentsAsync(filepath, csvText, "utf-8");
@@ -1045,7 +1135,7 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
           }];
           const animateNumber = (element, target) => {
             const duration = 1500;
-            const startTime = window.performance.now();
+            const startTime = ownerWindow.performance.now();
             const update = now => {
               if (!active || !container.isConnected || container.style.display === "none" || !prompt.promptNode.isConnected || prompt.promptNode.style.display === "none") {
                 return;
@@ -1193,14 +1283,14 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
             scheduleTimeout(() => {
               lineWrap.style.opacity = "1";
               lineWrap.style.transform = "translateY(0)";
-              lineWrap.dispatchEvent(new window.Event("transitionstart"));
+              lineWrap.dispatchEvent(new ownerWindow.Event("transitionstart"));
             }, i * 600);
           });
           scheduleTimeout(() => {
             launchFireworks();
           }, lines.length * 600);
         } catch (e) {
-          window.alert(e);
+          ownerWindow.alert(e);
         }
       }
     }]);
@@ -1212,11 +1302,11 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
       searchGeneration += 1;
       clearSuppressedSearch();
       for (const timer of pendingTimeouts) {
-        window.clearTimeout(timer);
+        ownerWindow.clearTimeout(timer);
       }
       pendingTimeouts.clear();
       for (const frame of pendingAnimationFrames) {
-        window.cancelAnimationFrame(frame);
+        ownerWindow.cancelAnimationFrame(frame);
       }
       pendingAnimationFrames.clear();
       for (const settle of pendingTurnResolvers) {
@@ -1224,9 +1314,7 @@ import type { ReadingTimeEntry } from "../../platform/persistence/storage.ts";
       }
       pendingTurnResolvers.clear();
       restorePromptSuggestions();
-      for (const id of commandIDs) {
-        ztoolkit.Prompt.unregister(id);
-      }
+      palette.release();
     };
   }
 

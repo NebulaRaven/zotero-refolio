@@ -855,6 +855,8 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
         const otherTree = other.ZoteroPane.libraryView.itemsView;
         assert(otherTree._renderCell.name === 'patchedRenderCell', 'Second window did not register cell decorations');
         assert(storage === addon.api.storage && journals === addon.api.journalStorage, 'A second window owns a different storage instance');
+        await waitFor(() => other.document.querySelector('#zotero-plugin-toolkit-prompt')?.parentElement.textContent.includes(api.getString('fulltext-translate')),
+          'Second window has no command palette with Refolio commands', 50);
       } finally {
         other.close();
         win.focus();

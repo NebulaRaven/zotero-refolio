@@ -23,6 +23,9 @@ import { config } from "../../config.ts";
   }
   export function buildMenuPopup(position, children) {
     const popupID = config.addonRef + "-menupopup";
+    // A menu has to belong to the window it opens in, which can be a separate reader window of Zotero 10.
+    // Zotero hands over reader toolbars without Xrays, and their windows then have no browsingContext.
+    const { document } = position.window ?? Components.utils.unwaiveXrays(position.node)?.ownerDocument.defaultView.browsingContext.topChromeWindow ?? window;
     document.querySelectorAll(`#${popupID}`).forEach(existing => existing.remove());
     const menupopup = ztoolkit.UI.appendElement({
       namespace: "xul",

@@ -20,11 +20,7 @@ import { config } from "../../config.ts";
         return;
       }
       active = false;
-      window.removeEventListener("unload", unregister);
       Zotero.Notifier.unregisterObserver(notifyID);
     };
-    window.addEventListener("unload", unregister, {
-      once: true
-    });
     return unregister;
   }

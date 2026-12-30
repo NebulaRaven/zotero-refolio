@@ -1,3 +1,4 @@
+import { KeyModifier } from "zotero-plugin-toolkit";
 import { RateLimitedRequestScheduler } from "./rateLimitedRequestScheduler.ts";
 import { getString, getErrorMessage } from "./locale.ts";
 import { getPref } from "./prefs.ts";
@@ -438,11 +439,15 @@ import { findAnnotationColorName } from "../features/annotations/annotationColor
     return escapedText;
   }
   export function registerShortcut(value, callback, type = "prefKey") {
-    let shortcutString = (type == "prefKey" ? getPref(`${value}`) : value).replace(/\s\+\s/g, ",").toLowerCase();
-    shortcutString = shortcutString.replace("ctrl", "control");
+    const configured = String((type == "prefKey" ? getPref(`${value}`) : value) ?? "");
+    // A plus sign with nothing after it is the key itself, as in "Ctrl + +".
+    const shortcutString = configured.replace(/\s*\+\s?(?=.)/g, ",").toLowerCase().replace("ctrl", "control");
+    // Clearing a shortcut in the settings turns it off. One without a key would fire whenever its modifiers are released.
+    if (!new KeyModifier(shortcutString).key) {
+      return () => {};
+    }
     const keyboardCallback = async (ev, options) => {
-      const _shortcutString = shortcutString.slice(0, -1) + shortcutString.slice(-1)[0].toUpperCase();
-      if (options.keyboard && options.keyboard.equals(shortcutString) || options.keyboard && options.keyboard.equals(_shortcutString)) {
+      if (options.keyboard && options.keyboard.equals(shortcutString)) {
         ztoolkit.log(shortcutString);
         await callback(ev);
       }
@@ -469,6 +474,10 @@ import { findAnnotationColorName } from "../features/annotations/annotationColor
       };
       if (!["Shift", "Meta", "Ctrl", "Alt", "Control"].includes(e.key)) {
         shortcut.key = e.key.toUpperCase();
+      }
+      // The toolkit has no key to match for a modifier alone or the space bar.
+      if (!shortcut.key?.trim()) {
+        return;
       }
       const keys: string[] = [];
       if (shortcut.control) {

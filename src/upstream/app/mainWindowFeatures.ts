@@ -141,9 +141,9 @@ import { FulltextTranslate } from "../features/reader/fulltextTranslate.ts";
       id: "collection-tree", scope: "library",
       start: ({ libraryView }) => initCollectionTree(libraryView)
     }, {
-      id: "commands",
-      isEnabled: enabled("commands"),
-      start: () => registerAllCommands()
+      id: "commands", scope: "window",
+      isEnabled: () => isEnabel("commands") || isEnabel("fulltextTranslate"),
+      start: ({ window }) => registerAllCommands(window)
     }, {
       id: "fulltext-translate",
       isEnabled: enabled("fulltextTranslate"),

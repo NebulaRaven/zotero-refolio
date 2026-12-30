@@ -29,19 +29,23 @@ const removeMainWindowFTL = win => win.document?.querySelector(`link[href="${mai
 let stopCitationUpdates: (() => void) | undefined;
 export async function onStartup() {
   await waitForZotero();
+  if (!addon.data.alive) return;
   await restoreMissingDefaultPreferences();
   clearRetiredPreferences();
   if (["default", "related"].includes(getPref("graphView.mode"))) setPref("graphView.mode", "citations");
   initLocale();
   await registerPrefs();
-  for (const win of Zotero.getMainWindows()) await onMainWindowLoad(win);
+  // A window that is still loading gets its own hook.
+  for (const win of Zotero.getMainWindows()) if (win.ZoteroPane?.loaded) await onMainWindowLoad(win);
+  if (!addon.data.alive) return;
   if (getPref("enable") !== false && getPref("function.citationGraph.enable") !== false) stopCitationUpdates ??= spRegisterCitationUpdates();
 }
 export function clearRetiredPreferences() {
   for (const key of spRetiredPreferences) Zotero.Prefs.clear(`${config.prefsPrefix}.${key}`, true);
 }
 export async function onMainWindowLoad(win) {
-  if (!addon.data.alive) return;
+  // Features read preferences and labels as they start; onStartup prepares both and then adds every window loaded by then.
+  if (!addon.data.alive || !addon.data.locale) return;
   const existing = windowRuntimes.get(win);
   if (existing) return existing.ready;
   const runtime = new FeatureRuntime({ addon, window: win }, reportFeatureFailure);
