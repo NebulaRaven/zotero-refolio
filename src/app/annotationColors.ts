@@ -5,7 +5,7 @@ import { modifyAnnotationColors } from "../upstream/features/annotations/annotat
 export async function editAnnotationColors() {
     const deleteSVG = `<svg viewBox="0 0 1024 1024" version="1.1" xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M202.666667 256h-42.666667a32 32 0 0 1 0-64h704a32 32 0 0 1 0 64H266.666667v565.333333a53.333333 53.333333 0 0 0 53.333333 53.333334h384a53.333333 53.333333 0 0 0 53.333333-53.333334V352a32 32 0 0 1 64 0v469.333333c0 64.8-52.533333 117.333333-117.333333 117.333334H320c-64.8 0-117.333333-52.533333-117.333333-117.333334V256z m224-106.666667a32 32 0 0 1 0-64h170.666666a32 32 0 0 1 0 64H426.666667z m-32 288a32 32 0 0 1 64 0v256a32 32 0 0 1-64 0V437.333333z m170.666666 0a32 32 0 0 1 64 0v256a32 32 0 0 1-64 0V437.333333z" fill="currentColor" p-id="4287"></path></svg>`;
     const renameSVG = `<svg viewBox="0 0 1024 1024" version="1.1" xmlns="http://www.w3.org/2000/svg" p-id="4719" width="16" height="16"><path d="M0 0h1024v1024H0z" fill="#FF4949" fill-opacity="0" p-id="4720"></path><path d="M426.666667 128v0.768a40.426667 40.426667 0 1 1 0 79.317333v0.746667h-136.981334a80.853333 80.853333 0 0 0-80.853333 80.853333V734.293333a80.853333 80.853333 0 0 0 80.853333 80.853334H734.293333a80.853333 80.853333 0 0 0 80.853334-80.853334L815.146667 554.666667c0.064-1.109333 0-2.24 0-3.370667a40.426667 40.426667 0 1 1 80.704 3.370667H896v179.648A161.685333 161.685333 0 0 1 734.314667 896H289.706667A161.685333 161.685333 0 0 1 128 734.314667V289.706667A161.685333 161.685333 0 0 1 289.685333 128H426.666667z m421.034666 20.053333l3.349334 3.370667a42.666667 42.666667 0 0 1 0 60.330667l-316.8 316.8a42.666667 42.666667 0 0 1-60.330667 0l-3.349333-3.370667a42.666667 42.666667 0 0 1 0-60.330667l316.8-316.8a42.666667 42.666667 0 0 1 60.330666 0z" fill="currentColor" ></path></svg>`;
-    const dialog = new ztoolkit.Dialog(1, 1).addCell(0, 0, {
+    const dialog = new ztoolkit.Dialog(1, 1).setDialogData({ loadCallback: fillDialog }).addCell(0, 0, {
       tag: "div",
       styles: {
         display: "flex",
@@ -210,7 +210,7 @@ export async function editAnnotationColors() {
       noDialogMode: true,
       fitContent: true
     });
-    dialog.window.addEventListener("load", () => {
+    function fillDialog() {
       const doc = dialog.window.document;
       ztoolkit.UI.appendElement({
         tag: "style",
@@ -302,6 +302,9 @@ export async function editAnnotationColors() {
       const colorsContainer = doc.querySelector("#colors-container");
       const previewColorsContainer = doc.querySelector("#preview-colors-container");
       const colorNameSettingContainer = doc.querySelector("#color-name-setting");
+      let selectedIndex = -1;
+      const readGroups = (): Array<[string, Array<[string, string]>]> => JSON.parse(getPref(`annotationColorsGroups`) || "[]");
+      const readColors = (): Array<[string, string]> => JSON.parse(getPref(`annotationColors`) || "[]");
       const updatePrefs = () => {
         const groups: Array<[string, Array<[string, string]>]> = [];
         getElements(groupsContainer.querySelectorAll(".item")).forEach(e => {
@@ -320,14 +323,8 @@ export async function editAnnotationColors() {
       const updatePreview = () => {
         const colorNameDirection = getPref(`annotationColorNameDirection`);
         const isShowColorName = getPref(`function.showAnnotationColorName.enable`);
-        const items = getElements(colorsContainer.querySelectorAll(".item")).filter(e => e.style.display == "flex");
-        const colors: Array<[string, string]> = [];
-        for (const item of items) {
-          const color = item.querySelector<HTMLInputElement>("input.color")!.value;
-          const name = item.querySelector<HTMLInputElement>("input.name")!.value;
-          colors.push([name, color]);
-        }
-        let width = items.length * 50;
+        const colors = readColors();
+        let width = colors.length * 50;
         if (isShowColorName && colorNameDirection == "horizontal") {
           width += colors.map(i => {
             const zhRes = i[0].match(/[\u4e00-\u9fa5]+/g);
@@ -343,7 +340,6 @@ export async function editAnnotationColors() {
         previewColorsContainer.style.left = `calc(50% - ${width / 2}px)`;
         previewColorsContainer.style.width = `${width}px`;
         previewColorsContainer.innerHTML = "";
-        ztoolkit.log(items);
         for (const arr of colors) {
           const color = arr[1];
           const name = arr[0];
@@ -378,14 +374,29 @@ export async function editAnnotationColors() {
             }]
           }, previewColorsContainer);
         }
-        setPref(`annotationColors`, JSON.stringify(colors));
-        updatePrefs();
         window.setTimeout(async () => {
           const reader = await ztoolkit.Reader.getReader();
           if (reader) {
             modifyAnnotationColors(reader);
           }
         });
+      };
+      /** Save the colors of the selected group, the only ones shown and open to editing, as the ones in use. */
+      const saveColors = () => {
+        const items = getElements(colorsContainer.querySelectorAll(".item")).filter(e => e.style.display == "flex");
+        setPref(`annotationColors`, JSON.stringify(items.map(item => [
+          item.querySelector<HTMLInputElement>("input.name")!.value,
+          item.querySelector<HTMLInputElement>("input.color")!.value
+        ])));
+        updatePrefs();
+        updatePreview();
+      };
+      const addAndSelectGroup = (name: string, colors: Array<[string, string]>) => {
+        const groups = readGroups();
+        selectedIndex = groups.push([name, colors]) - 1;
+        setPref(`annotationColorsGroups`, JSON.stringify(groups));
+        setPref(`annotationColors`, JSON.stringify(colors));
+        refresh();
       };
       const createColorItemNode = (cName, cValue, groupIdx, visible = false) => {
         const colorItemNode = ztoolkit.UI.appendElement({
@@ -425,7 +436,7 @@ export async function editAnnotationColors() {
               listeners: [{
                 type: "keyup",
                 listener: function () {
-                  updatePreview();
+                  saveColors();
                 }
               }]
             }]
@@ -454,7 +465,7 @@ export async function editAnnotationColors() {
                 listener: function (event) {
                   const input = event.currentTarget;
                   colorItemNode.querySelector("#color-dot").style.backgroundColor = input.value;
-                  updatePreview();
+                  saveColors();
                 }
               }]
             }]
@@ -482,7 +493,7 @@ export async function editAnnotationColors() {
                   if (node) {
                     node.before(colorItemNode);
                   }
-                  updatePreview();
+                  saveColors();
                 }
               }]
             }, {
@@ -501,7 +512,7 @@ export async function editAnnotationColors() {
                   if (node) {
                     colorItemNode.before(node);
                   }
-                  updatePreview();
+                  saveColors();
                 }
               }]
             }, {
@@ -520,7 +531,7 @@ export async function editAnnotationColors() {
                   if (colorItemNode.nextSibling) {
                     colorItemNode.nextSibling.before(newNode);
                   }
-                  updatePreview();
+                  saveColors();
                 }
               }]
             }, {
@@ -536,7 +547,7 @@ export async function editAnnotationColors() {
                 type: "click",
                 listener: () => {
                   colorItemNode.remove();
-                  updatePreview();
+                  saveColors();
                 }
               }]
             }]
@@ -548,22 +559,25 @@ export async function editAnnotationColors() {
         const colorNameDirection = getPref(`annotationColorNameDirection`);
         const isShowColorName = getPref(`function.showAnnotationColorName.enable`);
         const isAddColorNameTag = getPref(`function.addColorNameTag.enable`);
-        const groups = JSON.parse(getPref(`annotationColorsGroups`) || "[]");
-        const colors = JSON.parse(getPref(`annotationColors`) || "[]");
+        const groups = readGroups();
+        const colors = JSON.stringify(readColors());
+        const isCurrent = (group?: [string, Array<[string, string]>]) => !!group && JSON.stringify(group[1]) == colors;
+        if (!isCurrent(groups[selectedIndex])) {
+          selectedIndex = groups.findIndex(isCurrent);
+        }
         groupsContainer.innerHTML = "";
         colorsContainer.innerHTML = "";
         previewColorsContainer.innerHTML = "";
         colorNameSettingContainer.innerHTML = "";
-        let selectedRendered = false;
-        for (const group of groups) {
+        for (const [index, group] of groups.entries()) {
           const gName = group[0];
           const gColors = group[1];
-          const selected = JSON.stringify(gColors) == JSON.stringify(colors);
+          const selected = index === selectedIndex;
           const groupItemNode = ztoolkit.UI.appendElement({
             tag: "div",
-            classList: (selected && !selectedRendered ? ["selected"] : []).concat(["item", `group-${groups.indexOf(group)}`]),
+            classList: (selected ? ["selected"] : []).concat(["item", `group-${index}`]),
             attributes: {
-              index: String(groups.indexOf(group))
+              index: String(index)
             },
             styles: {
               padding: ".5em",
@@ -630,6 +644,16 @@ export async function editAnnotationColors() {
                     e.stopPropagation();
                     groupItemNode.remove();
                     updatePrefs();
+                    if (index < selectedIndex) {
+                      selectedIndex--;
+                    } else if (index === selectedIndex) {
+                      const [first] = readGroups();
+                      selectedIndex = 0;
+                      if (first) {
+                        setPref(`annotationColors`, JSON.stringify(first[1]));
+                      }
+                    }
+                    refresh();
                   }
                 }]
               }]
@@ -637,20 +661,17 @@ export async function editAnnotationColors() {
             listeners: [{
               type: "click",
               listener: () => {
-                if (groups.length > 1) {
-                  setPref(`annotationColors`, JSON.stringify(group[1]));
-                  refresh();
-                }
+                selectedIndex = index;
+                // The colors may have been edited since the group was listed.
+                setPref(`annotationColors`, JSON.stringify(readGroups()[index][1]));
+                refresh();
               }
             }]
           }, groupsContainer);
           for (const color of gColors) {
             const cName = color[0];
             const cValue = color[1];
-            createColorItemNode(cName, cValue, groups.indexOf(group), selected && !selectedRendered);
-          }
-          if (selected && !selectedRendered) {
-            selectedRendered = true;
+            createColorItemNode(cName, cValue, index, selected);
           }
         }
         ztoolkit.UI.appendElement({
@@ -822,16 +843,18 @@ export async function editAnnotationColors() {
         updatePreview();
       };
       doc.querySelector("#new-group")?.addEventListener("click", () => {
-        const groups = JSON.parse(getPref(`annotationColorsGroups`) || "[]");
-        const colors = JSON.parse(getPref(`annotationColors`) || "[]");
+        const groups = readGroups();
         groups.push([getString("untitled"), [[getString("prefs-color-example"), "#ffd400"]]]);
         setPref(`annotationColorsGroups`, JSON.stringify(groups));
         refresh();
       });
       doc.querySelector("#new-color")?.addEventListener("click", () => {
-        const groupIdx = groupsContainer.querySelector(".item.selected")?.getAttribute("index");
-        createColorItemNode(getString("prefs-color-example"), "#ffd400", Number(groupIdx), true);
-        updatePreview();
+        if (selectedIndex < 0) {
+          addAndSelectGroup(getString("untitled"), [...readColors(), [getString("prefs-color-example"), "#ffd400"]]);
+          return;
+        }
+        createColorItemNode(getString("prefs-color-example"), "#ffd400", selectedIndex, true);
+        saveColors();
       });
       doc.querySelector("#export-colors")?.addEventListener("click", () => {
         const items = getElements(colorsContainer.querySelectorAll(".item")).filter(e => e.style.display == "flex");
@@ -885,12 +908,7 @@ export async function editAnnotationColors() {
         if (groupName) {
           dialog.window.focus();
           ztoolkit.log("colors", colors);
-          const groups = JSON.parse(getPref(`annotationColorsGroups`) || "[]");
-          setPref(`annotationColors`, JSON.stringify(colors));
-          groups.push([groupName, colors]);
-          setPref(`annotationColorsGroups`, JSON.stringify(groups));
-          ztoolkit.log(groups);
-          refresh();
+          addAndSelectGroup(groupName, colors);
           new ztoolkit.ProgressWindow(getString("prefs-colors-import-success")).createLine({
             text: getString("prefs-colors-imported", {
               args: {
@@ -902,5 +920,5 @@ export async function editAnnotationColors() {
         }
       });
       refresh();
-    });
+    }
   }

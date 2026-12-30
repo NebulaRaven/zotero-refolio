@@ -733,6 +733,7 @@ stylepersonal-ui-select-pdf-style = Select a PDF style
 stylepersonal-ui-color-code-example = Color code, such as #ef5257
 stylepersonal-ui-css-code-example = CSS code, such as canvas { "{filter: ...; }" }
 stylepersonal-ui-no-tldr = No summary found
+stylepersonal-ui-tldr-request-failed = Could not retrieve the summary.
 stylepersonal-ui-no-doi = No DOI
 stylepersonal-ui-tag = Tag
 stylepersonal-ui-tag-color = Tag color

@@ -3,7 +3,41 @@ import { registerShortcut } from "../../utils/base.ts";
 import { shouldIgnoreSidebarShortcut } from "./sidebarShortcut.ts";
 import { config } from "../../config.ts";
 import { getString } from "../../utils/locale.ts";
-import { getElements } from "../../utils/dom.ts";
+import { getWindowReader } from "../../utils/reader.ts";
+  /** Zotero 10 has no library views; its window holds the only library. */
+  function toggleSplitter(win, libraryView: _ZoteroTypes.LibraryView | undefined, id: string) {
+    const splitter = (libraryView ? libraryView.getElement(id) : win.document.querySelector(`#${id}`))!;
+    splitter.setAttribute("state", splitter.getAttribute("state") == "collapsed" ? "" : "collapsed");
+  }
+  function toggleLeft(win, libraryView = win.ZoteroPane?.libraryView) {
+    if (win.Zotero_Tabs?.selectedType === "library") {
+      toggleSplitter(win, libraryView, "zotero-collections-splitter");
+    } else {
+      // A note tab has no left pane.
+      getWindowReader(win)?._iframeWindow?.document.querySelector<HTMLElement>("#sidebarToggle")?.click();
+    }
+  }
+  function toggleRight(win, libraryView = win.ZoteroPane?.libraryView) {
+    if (win.Zotero_Tabs?.selectedType === "library") {
+      toggleSplitter(win, libraryView, "zotero-items-splitter");
+    } else {
+      // The toggle buttons in reader and note tabs do the same.
+      win.ZoteroContextPane?.togglePane();
+    }
+  }
+  /** Keys pressed in any window arrive here, so the shortcuts are registered once and act on the window of the key. */
+  export function registerSidebarShortcuts() {
+    const register = (key: string, toggle: (win) => void) => registerShortcut(key, event => {
+      if (!shouldIgnoreSidebarShortcut(event)) {
+        toggle(event.view.browsingContext.topChromeWindow);
+      }
+    });
+    const releases = [
+      register("toogleSidebar.left.shortcut", win => toggleLeft(win)),
+      register("toogleSidebar.right.shortcut", win => toggleRight(win))
+    ];
+    return () => releases.forEach(release => release());
+  }
   export class ToggleSidebar {
     declare cleanups: Array<() => void | Promise<void>>;
     declare destroyed: boolean;
@@ -13,22 +47,7 @@ import { getElements } from "../../utils/dom.ts";
       this.libraryView = libraryView;
       this.cleanups = [];
       this.destroyed = false;
-      this.init();
-    }
-    init() {
       this.registerButtons();
-      this.registerShortcuts();
-    }
-    registerShortcuts() {
-      this.cleanups.push(registerShortcut("toogleSidebar.left.shortcut", event => {
-        if (!this.destroyed && (!this.libraryView || this.libraryView === ZoteroPane.libraryView) && !shouldIgnoreSidebarShortcut(event)) {
-          this.toogleLeft();
-        }
-      }), registerShortcut("toogleSidebar.right.shortcut", event => {
-        if (!this.destroyed && (!this.libraryView || this.libraryView === ZoteroPane.libraryView) && !shouldIgnoreSidebarShortcut(event)) {
-          this.toogleRight();
-        }
-      }));
     }
     /**
      * 注册主界面左右按钮
@@ -107,7 +126,7 @@ import { getElements } from "../../utils/dom.ts";
             if (this.destroyed) {
               return;
             }
-            this.toogleLeft();
+            toggleLeft(hbox.ownerDocument.defaultView, this.libraryView);
           }
         }]
       }, buttonContainer);
@@ -141,7 +160,7 @@ import { getElements } from "../../utils/dom.ts";
             if (this.destroyed) {
               return;
             }
-            this.toogleRight();
+            toggleRight(hbox.ownerDocument.defaultView, this.libraryView);
           }
         }]
       }, buttonContainer);
@@ -159,43 +178,4 @@ import { getElements } from "../../utils/dom.ts";
         cleanup();
       }
     }
-    toogleLeft() {
-      if (Zotero_Tabs.selectedType === "library") {
-        const splitter = (this.libraryView ? this.libraryView.getElement("zotero-collections-splitter") : document.querySelector("#zotero-collections-splitter"))!;
-        if (splitter.getAttribute("state") == "collapsed") {
-          splitter.setAttribute("state", "");
-        } else {
-          splitter.setAttribute("state", "collapsed");
-        }
-      } else if (Zotero_Tabs.selectedType == "reader") {
-        const reader = Zotero.Reader.getByTabID(Zotero_Tabs.selectedID);
-        const readerWindow = reader?._iframeWindow;
-        const sidebarToggle = readerWindow?.document.querySelector<HTMLElement>("#sidebarToggle");
-        sidebarToggle?.click();
-      } else if (Zotero_Tabs.selectedType == "note") {
-        const frame = document.querySelector<HTMLIFrameElement>(`vbox#${Zotero_Tabs.selectedID} #editor-view`)!;
-        getElements(frame.contentDocument?.querySelectorAll(".toolbar-button") || []).find(i => i.title == "Toggle left pane")?.click();
-      }
-    }
-    toogleRight() {
-      if (Zotero_Tabs.selectedType === "library") {
-        const splitter = (this.libraryView ? this.libraryView.getElement("zotero-items-splitter") : document.querySelector("#zotero-items-splitter"))!;
-        if (splitter.getAttribute("state") == "collapsed") {
-          splitter.setAttribute("state", "");
-          return;
-        } else {
-          splitter.setAttribute("state", "collapsed");
-          return;
-        }
-      } else if (Zotero_Tabs.selectedType == "reader") {
-        const reader = Zotero.Reader.getByTabID(Zotero_Tabs.selectedID);
-        const readerWindow = reader?._iframeWindow;
-        const node = readerWindow?.document.querySelector<HTMLElement>(".context-pane-toggle") || document.querySelector<HTMLElement>("#zotero-context-pane [data-action=\"toggle-pane\"]");
-        node?.click();
-      } else if (Zotero_Tabs.selectedType == "note") {
-        const frame = document.querySelector<HTMLIFrameElement>(`vbox#${Zotero_Tabs.selectedID} #editor-view`)!;
-        getElements(frame.contentDocument?.querySelectorAll(".toolbar-button") || []).find(i => i.title == "Toggle right pane")?.click();
-      }
-    }
   };
-

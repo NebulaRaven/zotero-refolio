@@ -4,7 +4,7 @@ import { registerTLDRPane } from "../features/reader/TLDR.ts";
 import { startAnnotationColorsFeature } from "../features/annotations/annotationColors.ts";
 import { mergeAnnotations,registerAttachmentVersionSwitch } from "../features/reader/reader.ts";
 import { PDFStyles } from "../features/reader/PDFStyles.ts";
-import { ToggleSidebar } from "../features/reader/toggleSidebar.ts";
+import { ToggleSidebar,registerSidebarShortcuts } from "../features/reader/toggleSidebar.ts";
 import { AddTags,initTags } from "../features/tags/tags.ts";
 import { GraphView } from "../features/collections/graphView.ts";
 import { registerAllButtons } from "../features/workspace/buttons.ts";
@@ -63,6 +63,10 @@ import { FulltextTranslate } from "../features/reader/fulltextTranslate.ts";
         const feature = new ToggleSidebar(libraryView);
         return () => feature.destroy();
       }
+    }, {
+      id: "sidebar-shortcuts",
+      isEnabled: enabled("toogleSidebar"),
+      start: () => registerSidebarShortcuts()
     }];
   }
   export function createStandardFeatures() {

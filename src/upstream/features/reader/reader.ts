@@ -5,6 +5,7 @@ import { removeElementsExcept } from "../../utils/dom.ts";
 import { buildMenuPopup } from "../../platform/zotero/menu.ts";
 import { reconcileReaderToolbarAfterInitialization } from "./readerToolbarLifecycle.ts";
 import { getReaderInstances,getReaderOuterDocument,unregisterReaderEventListenersByPluginID } from "../../utils/reader.ts";
+import { getTimers } from "../../utils/timers.ts";
 import { takeStaleOwnedEntries } from "./readerResourceLifecycle.ts";
 import { registerNotify } from "../../platform/zotero/notifier.ts";
 
@@ -163,16 +164,31 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
                 attributes: {
                   label: attItem.getDisplayTitle(),
                   type: "checkbox",
-                  checked: attItem.id == reader._item.id,
+                  // Zotero 11 takes any value of the attribute, even "false", as checked.
+                  checked: attItem.id == reader._item.id ? "true" : undefined,
                   tooltiptext: attItem.attachmentReaderType + "\n" + attItem.getDisplayTitle()
                 },
                 listeners: [{
                   type: "command",
                   listener: async () => {
-                    const index = Zotero_Tabs.selectedIndex;
-                    Zotero_Tabs.close(Zotero_Tabs.selectedID);
-                    await Zotero.Reader.open(attItem.id);
-                    Zotero_Tabs.move(Zotero_Tabs.selectedID, index);
+                    if (attItem.id == reader._item.id) {
+                      return;
+                    }
+                    // The current reader closes last, because a window closes with its only tab.
+                    if (!reader.tabID) {
+                      await Zotero.Reader.open(attItem.id, undefined, {
+                        openInWindow: true
+                      });
+                      reader.close();
+                      return;
+                    }
+                    const tabs = reader._window.Zotero_Tabs;
+                    const { tabIndex } = tabs._getTab(reader.tabID);
+                    await Zotero.Reader.open(attItem.id, undefined, {
+                      window: reader._window
+                    });
+                    reader.close();
+                    tabs.move(tabs.getTabIDByItemID(attItem.id), tabIndex);
                   }
                 }]
               });
@@ -192,7 +208,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
         if (!toplevelItem) {
           return;
         }
-        attItems = [];
+        const found: Zotero.Item[] = [];
         const ids = toplevelItem.getAttachments(false);
         for (const attachmentID of ids) {
           if (!active) {
@@ -204,12 +220,13 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
           }
           const exist = attItem && (attItem.isPDFAttachment() || attItem.isSnapshotAttachment()) && (await attItem.fileExists());
           if (exist) {
-            attItems.push(attItem);
+            found.push(attItem);
           }
         }
         if (!active) {
           return;
         }
+        attItems = found;
         const span = button.querySelector("#number");
         if (!span) {
           return;
@@ -260,7 +277,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       if (reconcileTimers.has(delay)) {
         return;
       }
-      const timer = window.setTimeout(() => {
+      const timer = getTimers().setTimeout(() => {
         reconcileTimers.delete(delay);
         reconcileReaders();
       }, delay);
@@ -281,7 +298,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       unregisterTabNotifier();
       Zotero.Reader.unregisterEventListener("renderToolbar", toolbarHandler);
       for (const timer of reconcileTimers.values()) {
-        window.clearTimeout(timer);
+        getTimers().clearTimeout(timer);
       }
       reconcileTimers.clear();
       for (const doc of buttons.keys()) {

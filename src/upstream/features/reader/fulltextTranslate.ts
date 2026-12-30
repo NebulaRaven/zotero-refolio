@@ -4,6 +4,8 @@ interface MathFragment { latex: string; isBlock: boolean; base64?: string; }
 import { LocalStorage } from "../../platform/persistence/storage.ts";
 import { config } from "../../config.ts";
 import { getString } from "../../utils/locale.ts";
+import { getReaderViewWindow } from "../../utils/reader.ts";
+import { getTimers } from "../../utils/timers.ts";
 import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } from "./microsoftTranslation.ts";
   export class FulltextTranslate {
     declare disposed: boolean;
@@ -41,27 +43,33 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
             signal
           } = controller;
           this.progressElement = undefined;
+          // The palette may belong to a window that only shows a reader.
+          const win = palette.promptNode.ownerDocument.defaultView;
+          const { Zotero_Tabs, ZoteroPane } = win;
           let attItem;
           try {
             if (Zotero_Tabs.selectedIsLibrary ?? Zotero_Tabs.selectedID === "zotero-pane") {
               const selectedItem = ZoteroPane.getSelectedItems()?.[0];
-              attItem = await selectedItem?.getBestAttachment();
+              attItem = selectedItem?.isRegularItem() ? await selectedItem.getBestAttachment() : selectedItem;
             } else {
               attItem = Zotero.Reader.getByTabID(Zotero_Tabs.selectedID)?._item;
             }
             this.ensureActive(signal);
-            if (!attItem) {
-              window.alert(getString("fulltext-translate-no-pdf"));
+            if (!attItem?.isPDFAttachment()) {
+              win.alert(getString("fulltext-translate-no-pdf"));
               return;
             }
-            const item = attItem.parentItem;
+            if (typeof Zotero.PDFTranslate?.api?.translate !== "function") {
+              win.alert(getString("fulltext-translate-missing-plugin"));
+              return;
+            }
             this.infoContainer = palette.createCommandsContainer();
             this.infoContainer.style.padding = "1em";
             this.infoContainer.style.display = "flex";
             this.infoContainer.style.flexDirection = "column";
             this.showInfo(getString("fulltext-processing", {
               args: {
-                title: item.getField("title")
+                title: this.escapeHtml((attItem.parentItem || attItem).getField("title"))
               }
             }));
             await this.process(attItem.id, signal);
@@ -72,7 +80,7 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
             ztoolkit.log(e);
             this.showInfo(getString("fulltext-fatal-error", {
               args: {
-                error: String((e as Error).message || e)
+                error: this.escapeHtml(String((e as Error).message || e))
               }
             }));
           } finally {
@@ -81,7 +89,7 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
           if (this.disposed || signal.aborted) {
             return;
           }
-          const timer = window.setTimeout(() => {
+          const timer = getTimers().setTimeout(() => {
             this.exitTimers.delete(timer);
             if (this.disposed || signal.aborted) {
               return;
@@ -95,17 +103,16 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
         name: getString("fulltext-translate-toggle-original"),
         label: "Refolio",
         when: () => {
+          // The palette opens in the main window used last.
+          const { Zotero_Tabs } = Services.wm.getMostRecentWindow("navigator:browser") as _ZoteroTypes.MainWindow;
           return Zotero_Tabs.selectedType == "reader" && Zotero.Reader.getByTabID(Zotero_Tabs.selectedID)!._item.getTags().some(i => i.tag == "全文翻译");
         },
-        callback: async () => {
-          if (this.disposed) {
-            return;
-          }
-          const reader = await ztoolkit.Reader.getReader();
+        callback: async palette => {
+          const reader = Zotero.Reader.getByTabID(palette.promptNode.ownerDocument.defaultView.Zotero_Tabs.selectedID);
           if (this.disposed || !reader) {
             return;
           }
-          const body = (reader?._internalReader._primaryView)._iframeWindow.document.querySelector("body");
+          const body = getReaderViewWindow(reader._internalReader._primaryView).document.querySelector("body");
           if (!body) {
             return;
           }
@@ -127,7 +134,7 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
       }
       this.activeAbortControllers.clear();
       for (const timer of this.exitTimers) {
-        window.clearTimeout(timer);
+        getTimers().clearTimeout(timer);
       }
       this.exitTimers.clear();
       ztoolkit.Prompt.unregister(`${config.addonRef}-fulltext-translate`);
@@ -160,10 +167,10 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
           reject(new Error("Fulltext translation was cancelled"));
         };
         const cleanup = () => {
-          window.clearTimeout(timer);
+          getTimers().clearTimeout(timer);
           signal.removeEventListener("abort", onAbort);
         };
-        const timer = window.setTimeout(() => {
+        const timer = getTimers().setTimeout(() => {
           cleanup();
           resolve();
         }, milliseconds);
@@ -230,6 +237,29 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
       this.ensureActive(signal);
       await this.attachSnapshot(htmlString, itemID, signal);
     }
+    /** Number of pages in the file, 0 when it cannot be read. The text alone does not tell: pages without any leave no trace in it. */
+    async getPageCount(pdfItem): Promise<number> {
+      try {
+        const { totalPages } = await Zotero.PDFWorker.getFullText(pdfItem.id, 1, true);
+        return totalPages || 0;
+      } catch (error) {
+        ztoolkit.log("Could not read the page count of the PDF", error);
+        return 0;
+      }
+    }
+    /** Number of pages the cached Markdown was made from. Entries without it were requested by the page breaks in the text. */
+    async getCachedPageCount(pdfItem): Promise<number> {
+      const pages = this.cache.get(pdfItem, "mineru-pages");
+      if (pages) {
+        return pages;
+      }
+      try {
+        return String(await pdfItem.attachmentText).split("\n\n").length;
+      } catch (error) {
+        ztoolkit.log("Could not read the text of the PDF", error);
+        return 0;
+      }
+    }
     async pdf2md(itemID, signal) {
       this.ensureActive(signal);
       await this.cache.lock.promise;
@@ -244,23 +274,16 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
       if (!filepath) {
         throw new Error(getString("fulltext-pdf-path-unavailable"));
       }
+      let totalPages = await this.getPageCount(pdfItem);
+      this.ensureActive(signal);
       const mdString = this.cache.get(pdfItem, "mineru-md");
-      if (mdString && typeof addon !== "undefined" && addon.data.env == "production") {
+      if (mdString && typeof addon !== "undefined" && addon.data.env == "production" && (!totalPages || await this.getCachedPageCount(pdfItem) >= totalPages)) {
+        this.ensureActive(signal);
         this.showInfo(getString("fulltext-cache-hit"));
         return mdString;
       }
-      let totalPages = 0;
-      try {
-        const text = await pdfItem.attachmentText;
-        this.ensureActive(signal);
-        if (typeof text === "string") {
-          totalPages = text.split("\n\n").length;
-          ztoolkit.log(`[Page Strategy] \u6210\u529F\u901A\u8FC7 attachmentText \u83B7\u53D6\u9875\u6570: ${totalPages}`);
-        }
-      } catch (e) {
-        ztoolkit.log(`[Page Strategy] \u83B7\u53D6 attachmentText \u5931\u8D25: ${e}`);
-      }
-      if (!totalPages || totalPages <= 0) {
+      this.ensureActive(signal);
+      if (!totalPages) {
         this.showInfo(getString("fulltext-page-count-fallback"));
         totalPages = 20;
       }
@@ -328,6 +351,7 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
       }
       this.ensureActive(signal);
       await this.cache.set(pdfItem, "mineru-md", combinedMdString);
+      await this.cache.set(pdfItem, "mineru-pages", totalPages);
       this.ensureActive(signal);
       this.showInfo(getString("fulltext-segments-complete"));
       return combinedMdString;
@@ -365,13 +389,13 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
         this.showInfo(getString("fulltext-api-upload-rejected", {
           args: {
             range: data.page_range,
-            error: result.msg || getString("unknown")
+            error: this.escapeHtml(result.msg || getString("unknown"))
           }
         }));
         if (result.data && result.data.err_msg) {
           this.showInfo(getString("fulltext-error-detail", {
             args: {
-              error: result.data.err_msg
+              error: this.escapeHtml(result.data.err_msg)
             }
           }));
         }
@@ -528,22 +552,16 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
       await Promise.all(workers);
       return results;
     }
+    /** Swap formulas for placeholders the translation leaves alone. \$ is a dollar sign, in a formula as well as in the text. */
     protectMath(text) {
-      let res = text.replace(/\$\$([\s\S]+?)\$\$/g, (match, p1) => {
-        this.mathCache.push({
-          latex: p1,
-          isBlock: true
-        });
-        return ` MTHZ${this.mathCache.length - 1}Z `;
-      });
-      res = res.replace(/\$([^$]+?)\$/g, (match, p1) => {
-        this.mathCache.push({
-          latex: p1,
-          isBlock: false
-        });
-        return ` MTHZ${this.mathCache.length - 1}Z `;
-      });
-      return res;
+      const protect = (latex, isBlock) => {
+        // Formulas in the HTML tables are escaped like the rest of the table.
+        latex = latex.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+        return ` MTHZ${this.mathCache.push({ latex, isBlock }) - 1}Z `;
+      };
+      return text.replace(/(?<!\\)\$\$((?:\\[\s\S]|[^\\])+?)\$\$/g, (match, latex) => protect(latex, true))
+        .replace(/(?<!\\)\$((?:\\[\s\S]|[^$\\])+?)\$/g, (match, latex) => protect(latex, false))
+        .replace(/\\\$/g, "$");
     }
     async preloadMathSvgs(signal) {
       this.ensureActive(signal);
@@ -586,10 +604,11 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
           return `<img src="${item.base64}" style="${style}" alt="${this.escapeHtml(getString("ui-formula"))}" />`;
         }
         if (item) {
+          const latex = this.escapeHtml(item.latex);
           if (item.isBlock) {
-            return `$$${item.latex}$$`;
+            return `$$${latex}$$`;
           } else {
-            return `$${item.latex}$`;
+            return `$${latex}$`;
           }
         } else {
           return match;
@@ -705,6 +724,8 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
       await this.preloadMathSvgs(signal);
       const translatableBlocks = parsedBlocks.filter(b => b.type !== "math" && b.type !== "table" && b.type !== "ignore");
       let completedCount = 0;
+      let translatedCount = 0;
+      let failedCount = 0;
       this.progressElement = null;
       const tasks = translatableBlocks.map(block => async () => {
         this.ensureActive(signal);
@@ -712,13 +733,30 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
         if (block.type.startsWith("h")) {
           textToTranslate = textToTranslate.replace(/^(#{1,6})\s+/, "");
         }
-        block.translated = await this.translateWithRetry(textToTranslate, 3, signal);
+        if (this.needsTranslation(textToTranslate)) {
+          block.translated = await this.translateWithRetry(textToTranslate, 3, signal);
+          if (block.translated) {
+            translatedCount++;
+          } else {
+            failedCount++;
+            block.translated = getString("fulltext-translation-failed-original", {
+              args: {
+                text: textToTranslate
+              }
+            });
+          }
+        } else {
+          block.translated = textToTranslate;
+        }
         this.ensureActive(signal);
         completedCount++;
         this.updateProgress(completedCount, translatableBlocks.length, textToTranslate, getString("fulltext-translating-text"));
         return block;
       });
       await this.runConcurrentTasks(tasks, this.CONCURRENCY_LIMIT, signal);
+      if (failedCount && !translatedCount) {
+        throw new Error(getString("ui-translation-failed"));
+      }
       let htmlString = `<div style="padding: 2em; padding-bottom: 0;">`;
       let bodyString = "";
       let isFirstH1 = true;
@@ -741,9 +779,8 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
           continue;
         }
         if (block.type === "math") {
-          const cleanLatex = block.original.replace(/\$\$/g, "");
           bodyString += `<div style="text-align: center; margin: 1em 0; overflow-x: auto;">
-          <img src="${this.mathCache.find(m => m.latex === cleanLatex)?.base64 || ""}" style="max-width: 100%;" />
+          ${this.restoreAndRenderMath(this.escapeHtml(block.originalProtected))}
         </div>`;
           continue;
         }
@@ -828,50 +865,61 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
       if (!pdfItem) {
         throw new Error(getString("fulltext-pdf-path-unavailable"));
       }
-      const attItem = await Zotero.Attachments.importFromSnapshotContent({
-        title: pdfItem.parentItem?.getField("title"),
-        url: "https://github.com/MuiseDestiny/zotero-style",
-        snapshotContent: htmlString,
-        libraryID: pdfItem.libraryID,
-        parentItemID: pdfItem.parentID
-      });
+      const options = {
+        title: (pdfItem.parentItem || pdfItem).getField("title"),
+        url: "https://github.com/MuiseDestiny/zotero-style"
+      };
+      let attItem: Zotero.Item;
+      if (pdfItem.parentID) {
+        attItem = await Zotero.Attachments.importFromSnapshotContent({
+          ...options,
+          snapshotContent: htmlString,
+          parentItemID: pdfItem.parentID
+        });
+      } else {
+        // importFromSnapshotContent() can only put an attachment without a parent item in My Library.
+        const directory = (await Zotero.Attachments.createTemporaryStorageDirectory()).path;
+        const filename = "index.html";
+        await Zotero.File.putContentsAsync(PathUtils.join(directory, filename), htmlString);
+        attItem = await Zotero.Attachments.createURLAttachmentFromTemporaryStorageDirectory({
+          ...options,
+          directory,
+          filename,
+          contentType: "text/html",
+          libraryID: pdfItem.libraryID,
+          collections: pdfItem.getCollections()
+        });
+      }
       this.ensureActive(signal);
       attItem.addTag("全文翻译");
       Zotero.Reader.open(attItem.id);
     }
-    async translateWithRetry(text, retries = 3, signal) {
-      this.ensureActive(signal);
-      if (!text || text.trim().length <= 2 || /^(MTHZ\d+Z|\s)+$/.test(text)) {
-        return text;
-      }
+    needsTranslation(text) {
+      return text?.trim().length > 2 && !/^(MTHZ\d+Z|\s)+$/.test(text);
+    }
+    /** The translation, or undefined when every attempt failed. */
+    async translateWithRetry(text, retries = 3, signal): Promise<string | undefined> {
       for (let i = 0; i < retries; i++) {
         this.ensureActive(signal);
         try {
           const res = await this.translate(text, signal);
           this.ensureActive(signal);
-          if (res && res.trim() !== "" && res !== getString("ui-translation-failed") && res !== getString("fulltext-translate-missing-plugin")) {
+          if (res?.trim()) {
             return res;
           }
-        } catch (e) {}
+        } catch (error) {
+          ztoolkit.log("[FulltextTranslate] Translation request failed", error);
+        }
         await this.delay(1000 + Math.random() * 2000, signal);
       }
-      return getString("fulltext-translation-failed-original", {
-        args: {
-          text
-        }
-      });
     }
-    async translate(text, signal) {
+    async translate(text, signal): Promise<string | undefined> {
       this.ensureActive(signal);
       const sl = Zotero.Prefs.get("ZoteroPDFTranslate.sourceLanguage") || "auto";
       const tl = Zotero.Prefs.get("ZoteroPDFTranslate.targetLanguage") || "zh-Hans";
-      const translate = Zotero.PDFTranslate?.api?.translate;
-      if (typeof translate !== "function") {
-        return getString("fulltext-translate-missing-plugin");
-      }
       try {
         // PDF Translate keeps its target language (langto) in a string preference.
-        const res = await translate.call(Zotero.PDFTranslate!.api, text, {
+        const res = await Zotero.PDFTranslate!.api.translate(text, {
           pluginID: config.addonID,
           langto: tl as string
         });
@@ -879,7 +927,9 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
         if (res.status == "success") {
           return res.result;
         }
-      } catch (e) {}
+      } catch (error) {
+        ztoolkit.log("[FulltextTranslate] Translate for Zotero failed, using Microsoft Translator", error);
+      }
       const request = buildMicrosoftTranslationRequest(text, sl, tl);
       const msRes = await Zotero.HTTP.request("POST", request.url, {
         body: request.body,
@@ -891,9 +941,8 @@ import { buildMicrosoftTranslationRequest,parseMicrosoftTranslationResponse } fr
       });
       this.ensureActive(signal);
       if (msRes.status == 200) {
-        return parseMicrosoftTranslationResponse(msRes.responseText || msRes.response) || getString("ui-translation-failed");
+        return parseMicrosoftTranslationResponse(msRes.responseText || msRes.response) || undefined;
       }
-      return getString("ui-translation-failed");
     }
   };
 

@@ -22,7 +22,7 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
     declare isActivated: boolean;
     declare destroyed: boolean;
     declare hangCount: number;
-    declare lastLocation: { pageIndex: number; left: number; top: number; scale: number; };
+    declare lastLocation: { pageIndex: number; left: number; top: number; scale: number; readingModeTop?: number; };
     declare recordInterval: any;
     declare boundActivate: any;
     declare boundDeactivate: any;
@@ -131,14 +131,19 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
       if (this.destroyed || !this.isActivated || !item) {
         return;
       }
-      const view = reader._internalReader?._lastView as _ZoteroTypes.Reader.PDFView | undefined;
-      const pdf = view?._iframeWindow?.PDFViewerApplication;
+      const internal = reader._internalReader;
+      const view = internal?._lastView as _ZoteroTypes.Reader.PDFView | undefined;
+      // Reading Mode puts a view of its own over the PDF view and turns that to the page being read.
+      const inReadingMode = !!view && !view._iframeWindow?.PDFViewerApplication;
+      const pdfView = (inReadingMode ? internal._lastViewPrimary ? internal._primaryView : internal._secondaryView : view) as _ZoteroTypes.Reader.PDFView | undefined;
+      const pdf = pdfView?._iframeWindow?.PDFViewerApplication;
       const currentLocation = pdf?.pdfViewer?._location;
       if (!pdf || !currentLocation) {
         return;
       }
       const pageIndex = currentLocation.pageNumber;
-      const isSamePosition = this.lastAttachment === reader._item
+      const readingModeTop = inReadingMode ? view._iframeWindow?.scrollY : undefined;
+      const isSamePosition = this.lastAttachment === reader._item && readingModeTop === this.lastLocation.readingModeTop
         && pageIndex === this.lastLocation.pageIndex && currentLocation.left === this.lastLocation.left && currentLocation.top === this.lastLocation.top && currentLocation.scale === this.lastLocation.scale;
       if (isSamePosition) {
         this.hangCount++;
@@ -148,7 +153,8 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
           pageIndex,
           left: currentLocation.left,
           top: currentLocation.top,
-          scale: currentLocation.scale
+          scale: currentLocation.scale,
+          readingModeTop
         };
         this.hangCount = 0;
       }

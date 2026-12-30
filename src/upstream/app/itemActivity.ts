@@ -8,7 +8,7 @@ import { getCurrentUTCTime,isEnabel } from "../utils/base.ts";
       return;
     }
     const item = Zotero.Items.get(itemID);
-    if (!item) {
+    if (!item || !item.isEditable()) {
       return;
     }
     const timestamp = getCurrentUTCTime();
@@ -20,11 +20,12 @@ import { getCurrentUTCTime,isEnabel } from "../utils/base.ts";
       });
     }
   }
+  /** The item of a tab the user opened or selected; restoring a session and unloading unused tabs add tabs that stay unloaded. */
   export function getNotifiedTabItemID(event, ids, extraData) {
-    if (event === "close") {
-      const tabs = Zotero_Tabs;
-      return tabs._history?.slice(-1)[0]?.[0]?.data?.itemID;
+    const tab = extraData?.[ids[0]];
+    if (event === "close" || tab?.type?.endsWith("-unloaded")) {
+      return;
     }
-    return extraData?.[ids[0]]?.itemID || Zotero.Reader.getByTabID(Zotero_Tabs.selectedID)?._item?.id || undefined;
+    return tab?.itemID ?? tab?.data?.itemID ?? Zotero.Reader.getByTabID(ids[0])?._item?.id;
   }
 

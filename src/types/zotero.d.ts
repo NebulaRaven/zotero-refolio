@@ -35,7 +35,6 @@ declare global {
       setState(state: Record<string, unknown>): void;
       getTagsAndScope(): Promise<{ tags: Array<{ tag: string }>; [key: string]: unknown }>;
     }
-    interface ReaderInstance<T extends keyof Reader.ViewTypeMap = 'pdf' | 'epub' | 'snapshot'> { currentPDFStyle?: string; }
     interface ItemTree {
       /** The rows selected in the collection tree whose items the list shows. */
       readonly collectionTreeRows?: Zotero.CollectionTreeRow[];
@@ -49,7 +48,6 @@ declare global {
       // With onRow, db.js passes each mozIStorageRow and a cancel function to the callback and resolves to undefined.
       queryAsync(sql: string, params: DB.QueryParams | undefined, options: { inBackup?: boolean; noParseParams?: boolean; noCache?: boolean; onRow: (row: mozIStorageRow, cancel: () => void) => void }): Promise<undefined>;
     }
-    interface Zotero_Tabs { _history: Array<Array<{ data?: { itemID?: number } }>>; }
     interface Tags {
       removeFromLibrary(libraryID: number, tagIDs: number[], onProgress?: Function, types?: number[]): Promise<void>;
       setColor(libraryID: number, name: string, color: string, position?: number): Promise<void>;

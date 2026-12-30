@@ -713,6 +713,7 @@ stylepersonal-ui-select-pdf-style = Выберите стиль PDF
 stylepersonal-ui-color-code-example = Код цвета, например #ef5257
 stylepersonal-ui-css-code-example = Код CSS, например canvas { "{filter: ...; }" }
 stylepersonal-ui-no-tldr = Краткое содержание не найдено
+stylepersonal-ui-tldr-request-failed = Не удалось получить краткое содержание.
 stylepersonal-ui-no-doi = Нет DOI
 stylepersonal-ui-tag = Тег
 stylepersonal-ui-tag-color = Цвет тега

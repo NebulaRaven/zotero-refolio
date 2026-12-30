@@ -3,6 +3,10 @@ import { getPref } from "../../utils/prefs.ts";
 import { config } from "../../config.ts";
 import { getString } from "../../utils/locale.ts";
 import { getSuccessfulTldrTranslation,getTldrTextFromResponse,prepareTldrText } from "./tldrLogic.ts";
+  /** Extra holds one field per line, so everything after a line break would no longer belong to the TLDR. */
+  function toSingleLine(text: string) {
+    return text.replace(/\s*[\r\n]+\s*/g, " ").trim();
+  }
   export function registerTLDRPane(win) {
     let active = true;
     const states = new WeakMap<Element, { item: Zotero.Item; dirty: boolean }>();
@@ -10,6 +14,21 @@ import { getSuccessfulTldrTranslation,getTldrTextFromResponse,prepareTldrText } 
       const state = { item, dirty: false };
       states.set(body, state);
       return state;
+    };
+    const switchItem = (body: Element, item: Zotero.Item) => {
+      const inputNode = body.querySelector<EditableText>("editable-text#TLDR");
+      const previous = states.get(body);
+      if (inputNode) {
+        if (previous?.dirty) saveInput(inputNode, previous.item);
+        inputNode.value = "";
+      }
+      return bindItem(body, item);
+    };
+    const saveInput = async (inputNode: EditableText, item: Zotero.Item) => {
+      inputNode.value = toSingleLine(inputNode.value);
+      try {
+        await ztoolkit.ExtraField.setExtraField(item, "TLDR", inputNode.value);
+      } catch (error) { ztoolkit.log("Failed to save TLDR", error); }
     };
     const isCurrent = (body: Element, state: { item: Zotero.Item; dirty: boolean }) =>
       active && body.isConnected && states.get(body) === state;
@@ -42,11 +61,9 @@ import { getSuccessfulTldrTranslation,getTldrTextFromResponse,prepareTldrText } 
             return;
           }
           const state = states.get(body);
-          if (!state?.item) return;
+          if (!state?.dirty) return;
           bindItem(body, state.item);
-          try {
-            await ztoolkit.ExtraField.setExtraField(state.item, "TLDR", inputNode.value);
-          } catch (error) { ztoolkit.log("Failed to save TLDR", error); }
+          await saveInput(inputNode, state.item);
         });
       },
       onRender: async ({
@@ -62,14 +79,19 @@ import { getSuccessfulTldrTranslation,getTldrTextFromResponse,prepareTldrText } 
         }
         const current = states.get(body);
         if (current?.item?.id === item.id && current.dirty) return;
-        const state = bindItem(body, item);
+        const state = current?.item?.id === item.id ? bindItem(body, item) : switchItem(body, item);
         inputNode.placeholder = getString("ui-no-tldr");
         const savedTldr = ztoolkit.ExtraField.getExtraField(item, "TLDR");
         if (savedTldr) {
           inputNode.value = savedTldr;
           return;
         }
-        const tldr = await getItemTLDR(item, () => isCurrent(body, state));
+        let tldr = "";
+        try {
+          tldr = await getItemTLDR(item, () => isCurrent(body, state));
+        } catch (error) {
+          ztoolkit.log("TLDR request failed", error);
+        }
         if (!isCurrent(body, state) || !inputNode.isConnected) {
           return;
         }
@@ -85,7 +107,7 @@ import { getSuccessfulTldrTranslation,getTldrTextFromResponse,prepareTldrText } 
           setEnabled(false);
           return false;
         }
-        if (states.get(body)?.item?.id !== item?.id) bindItem(body, item);
+        if (states.get(body)?.item?.id !== item?.id) switchItem(body, item);
         if (!["reader", "library"].includes(tabType)) {
           setEnabled(false);
         }
@@ -108,7 +130,7 @@ import { getSuccessfulTldrTranslation,getTldrTextFromResponse,prepareTldrText } 
             return;
           }
           const inputNode = body.querySelector<EditableText>("editable-text#TLDR");
-          if (!inputNode) {
+          if (!inputNode?.value.trim()) {
             return;
           }
           const state = bindItem(body, item);
@@ -117,8 +139,8 @@ import { getSuccessfulTldrTranslation,getTldrTextFromResponse,prepareTldrText } 
             if (!translated || !isCurrent(body, state)) {
               return;
             }
-            inputNode.value = translated;
-            await ztoolkit.ExtraField.setExtraField(item, "TLDR", translated);
+            inputNode.value = toSingleLine(translated);
+            await ztoolkit.ExtraField.setExtraField(item, "TLDR", inputNode.value);
             if (active && body.isConnected) {
               onUpdateHeight({
                 body
@@ -145,7 +167,7 @@ import { getSuccessfulTldrTranslation,getTldrTextFromResponse,prepareTldrText } 
           }
           const DOI = item.getField("DOI");
           if (!DOI) {
-            inputNode.value = getString("ui-doi-required-for-summary");
+            inputNode.placeholder = getString("ui-doi-required-for-summary");
             new ztoolkit.ProgressWindow("TLDR").createLine({
               text: getString("ui-no-doi"),
               type: "default"
@@ -153,7 +175,17 @@ import { getSuccessfulTldrTranslation,getTldrTextFromResponse,prepareTldrText } 
             return;
           }
           const state = bindItem(body, item);
-          const tldr = await getItemTLDR(item, () => isCurrent(body, state));
+          let tldr = "";
+          try {
+            tldr = await getItemTLDR(item, () => isCurrent(body, state));
+          } catch (error) {
+            ztoolkit.log("TLDR request failed", error);
+            new ztoolkit.ProgressWindow("TLDR").createLine({
+              text: getString("ui-tldr-request-failed"),
+              type: "fail"
+            }).show();
+            return;
+          }
           if (!isCurrent(body, state)) return;
           if (tldr && inputNode.isConnected) {
             inputNode.value = tldr;
@@ -191,25 +223,27 @@ import { getSuccessfulTldrTranslation,getTldrTextFromResponse,prepareTldrText } 
     }
     const api = `https://api.semanticscholar.org/graph/v1/paper/${DOI}?fields=tldr`;
     const res = await Zotero.HTTP.request("GET", api, {
-      responseType: "json"
+      responseType: "json",
+      // 404 is the answer for a paper the service does not know.
+      successCodes: [200, 404]
     });
     if (!shouldContinue()) {
       return "";
     }
     const sourceText = getTldrTextFromResponse(res.response);
-    return prepareTldrText(sourceText, {
+    return toSingleLine(await prepareTldrText(sourceText, {
       autoTranslate: getPref(`tldr.autoTranslate`) === true,
       translate: getTldrTranslator(),
       persist: async text => {
-        if (!shouldContinue()) {
+        if (!shouldContinue() || !item.isEditable()) {
           return;
         }
-        await ztoolkit.ExtraField.setExtraField(item, "TLDR", text);
+        await ztoolkit.ExtraField.setExtraField(item, "TLDR", toSingleLine(text));
       },
       onTranslationError: error => {
         ztoolkit.log("TLDR auto translation failed", error);
       }
-    });
+    }));
   }
   export function getTldrTranslator() {
     const api = Zotero.PDFTranslate?.api;

@@ -615,6 +615,33 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
       report.pdfPageCount = view.pagesCount;
     } finally { reader.close(); }
   });
+  await check('A newly opened reader lists the other attachments of its item', async () => {
+    const parent = new Zotero.Item('journalArticle'); parent.libraryID = libraryID;
+    parent.setField('title', 'Attachment versions'); await parent.saveTx({ skipSelect: true });
+    const versions: Zotero.Item[] = [];
+    for (const title of ['Version A', 'Version B']) {
+      const version = await Zotero.Attachments.importFromFile({ file: options.fixture, parentItemID: parent.id });
+      version.setField('title', title); await version.saveTx({ skipSelect: true }); versions.push(version);
+    }
+    const reader = await Zotero.Reader.open(versions[1].id) as _ZoteroTypes.ReaderInstance<'pdf'> & { close(): void };
+    const shown: Array<[string | null, boolean]> = [];
+    const onShowing = event => {
+      if (event.target.id === 'stylepersonal-menupopup') for (const entry of event.target.children) shown.push([entry.getAttribute('label'), entry.hasAttribute('checked')]);
+    };
+    win.addEventListener('popupshowing', onShowing, true);
+    try {
+      await reader._initPromise;
+      // Switching tabs would add the button again, so the one drawn with the toolbar is pressed first.
+      const button = await waitFor(() => reader._iframeWindow?.document.querySelector<HTMLButtonElement>('#pdf-version-button'), 'Version button is missing');
+      button.click();
+      await waitFor(() => shown.length, 'The version menu did not open', 50);
+      assert(JSON.stringify(shown) === JSON.stringify([['Version A', false], ['Version B', true]]), 'Unexpected version menu: ' + JSON.stringify(shown));
+    } finally {
+      win.removeEventListener('popupshowing', onShowing, true);
+      mainDocument.querySelector<HTMLElement & { hidePopup(): void }>('#stylepersonal-menupopup')?.hidePopup();
+      reader.close();
+    }
+  });
   await check('Adjacent PDF highlights merge in one transaction and retain both pages and tags', async () => {
     const attachment = await Zotero.Attachments.importFromFile({ file: options.fixture, parentItemID: target.id });
     const highlight = async (pageIndex: number, text: string, rect: number[]) => {

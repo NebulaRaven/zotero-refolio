@@ -12,10 +12,10 @@ import { getString } from "../../utils/locale.ts";
       if (!active) {
         return;
       }
-      const tabID = e.target?.parentNode?.dataset.id;
-      const itemID = Zotero_Tabs._tabs.find(i => i.id == tabID)?.data.itemID;
+      const tabID = e.target?.closest?.(".tab")?.dataset.id;
+      const itemID = document.defaultView!.Zotero_Tabs._tabs.find(i => i.id == tabID)?.data.itemID;
       if (itemID) {
-        callAfterShowTabMenu(itemID, () => active);
+        callAfterShowTabMenu(document, itemID, () => active);
       }
     };
     container._tabMenuBound = onContextMenu;
@@ -31,7 +31,7 @@ import { getString } from "../../utils/locale.ts";
       }
     };
   }
-  export async function callAfterShowTabMenu(itemID, isActive = () => true) {
+  export async function callAfterShowTabMenu(document: Document, itemID, isActive = () => true) {
     let t = 0;
     const getMenuPopup = () => {
       return getElements<TabPopup>(document.querySelectorAll("popupset menupopup")).find(i => i.state == "open");
@@ -104,7 +104,7 @@ import { getString } from "../../utils/locale.ts";
           attributes: {
             label: tg.name,
             type: "checkbox",
-            checked: isExist
+            checked: isExist || undefined
           },
           listeners: [{
             type: "command",

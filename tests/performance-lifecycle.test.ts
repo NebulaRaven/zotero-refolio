@@ -229,6 +229,27 @@ test('closing a window keeps the custom style of readers in the other windows', 
   assert.equal(handlers.length, 0); assert.equal(observers.size, 0);
 });
 
+test('the tab menu opens from any part of a tab and marks only the groups that hold the item', async () => {
+  const dom = domFixture(), bar = new dom.Element(), tab = new dom.Element(), title = new dom.Element(), italic = new dom.Element('i');
+  tab.className = 'tab'; tab.dataset.id = 'tab-7'; title.append(italic); tab.append(title); bar.append(tab);
+  const items: Array<{ tag: string; attributes: Record<string, unknown> }> = [];
+  const popup = Object.assign(new dom.Element('menupopup'), { state: 'open', isConnected: true, querySelectorAll: () => [] });
+  // The bar belongs to a window that is not the active one.
+  const ctx = await load({ document: { querySelectorAll: () => [] }, getElements: nodes => [...nodes], getString: key => key,
+    addon: { api: { tabManager: { getTabGroups: async () => [{ name: 'in', itemIDs: [7] }, { name: 'out', itemIDs: [] }] } } },
+    Zotero_Tabs: { _tabs: [] },
+    ztoolkit: { log() {}, UI: { appendElement(options) { items.push(options); return { isConnected: true, querySelector: () => popup }; } } } },
+    'upstream/features/tabs/tabMenu.ts');
+  ctx.patchTabMenu({ querySelector: () => bar, querySelectorAll: () => [popup], defaultView: { Zotero_Tabs: { _tabs: [{ id: 'tab-7', data: { itemID: 7 } }] } } });
+  for (const target of [italic, title, tab]) {
+    items.length = 0; bar.fire('contextmenu', { target }); await settle();
+    assert.deepEqual(items.map(({ attributes }) => attributes.label).filter(Boolean), ['show-in-file-explorer', 'assign-to-tab-group', 'in', 'out']);
+  }
+  // The toolkit writes every value but undefined as an attribute, and Zotero 11 takes any "checked" attribute as checked.
+  assert.deepEqual(items.filter(({ attributes }) => attributes.type === 'checkbox').map(({ attributes }) => attributes.checked), [true, undefined]);
+  items.length = 0; bar.fire('contextmenu', { target: bar }); await settle(); assert.equal(items.length, 0);
+});
+
 async function storageFixture(write: (text: string) => Promise<unknown>) {
   const clock = timers();
   const ctx = await load({ window: clock, Zotero: { File: { putContentsAsync: (_file, text) => write(text) } },

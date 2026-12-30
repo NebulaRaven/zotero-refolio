@@ -211,7 +211,7 @@ async function readingFixture(backend: 'file' | 'note', row: object = {}) {
   Object.assign(ctx.window, { addEventListener() {}, removeEventListener() {}, setInterval(fn) { tick = fn; return 1; }, clearInterval() {} });
   vm.runInNewContext(await script(new URL('features/reader/record.ts', upstream)), ctx);
   const recorder = new ctx.Record();
-  return { ...f, storage, recorder, saved, tabs, disable() { enabled = false; },
+  return { ...f, storage, recorder, saved, tabs, readers, disable() { enabled = false; },
     async read(count: number) { for (let i = 0; i < count; i++) await tick(); } };
 }
 
@@ -225,6 +225,25 @@ test('switching PDFs at identical coordinates resets idle time, including attach
     const item = paper(selectedID === 1 ? 'B' : 'A');
     assert.equal(f.storage.get(item, 'readingTime').data[0], selectedID === 1 ? 60 : 140);
   }
+});
+
+test('Reading Mode counts time on the page of the covered PDF view until scrolling stops', async () => {
+  const f = await readingFixture('file');
+  const page = (pageNumber: number) => ({ _iframeWindow: {
+    PDFViewerApplication: { pagesCount: 2, pdfViewer: { _location: { pageNumber, top: 0, left: 0, scale: 1 } } }
+  } });
+  const overlay = { _iframeWindow: { scrollY: 0 } };
+  const internal: any = f.readers[0]._internalReader;
+  Object.assign(internal, { _lastView: overlay, _lastViewPrimary: true, _primaryView: page(2), _secondaryView: page(1) });
+  for (let i = 0; i < 5; i++) {
+    overlay._iframeWindow.scrollY += 100;
+    await f.read(1);
+  }
+  await f.read(6);
+  internal._lastViewPrimary = false;
+  await f.read(1);
+  await f.recorder.destroy();
+  assert.deepEqual(plain(f.storage.get(paper('A'), 'readingTime')), { page: 2, data: { 0: 20, 1: 160 } });
 });
 
 for (const backend of ['file', 'note'] as const) {

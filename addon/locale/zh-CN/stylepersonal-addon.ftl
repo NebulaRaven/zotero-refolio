@@ -736,6 +736,7 @@ stylepersonal-ui-select-pdf-style = 选择 PDF 样式
 stylepersonal-ui-color-code-example = 颜色代码，例如 #ef5257
 stylepersonal-ui-css-code-example = CSS 代码，例如 canvas { "{filter: ...; }" }
 stylepersonal-ui-no-tldr = 暂无摘要
+stylepersonal-ui-tldr-request-failed = 获取摘要失败。
 stylepersonal-ui-no-doi = 没有 DOI
 stylepersonal-ui-tag = 标签
 stylepersonal-ui-tag-color = 标签颜色

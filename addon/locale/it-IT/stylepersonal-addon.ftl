@@ -714,6 +714,7 @@ stylepersonal-ui-select-pdf-style = Seleziona uno stile PDF
 stylepersonal-ui-color-code-example = Codice colore, ad esempio #ef5257
 stylepersonal-ui-css-code-example = Codice CSS, ad esempio canvas { "{filter: ...; }" }
 stylepersonal-ui-no-tldr = Nessun riepilogo trovato
+stylepersonal-ui-tldr-request-failed = Impossibile recuperare il riepilogo.
 stylepersonal-ui-no-doi = Nessun DOI
 stylepersonal-ui-tag = Tag
 stylepersonal-ui-tag-color = Colore del tag

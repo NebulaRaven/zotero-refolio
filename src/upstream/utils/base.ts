@@ -287,7 +287,8 @@ import { findAnnotationColorName } from "../features/annotations/annotationColor
   export function addColorNameTag() {
     let active = true;
     const unregisterNotify = registerNotify(["item"], async (event, type, ids, extraData) => {
-      if (event !== "add") {
+      // Sync sets this flag on the annotations it downloads; tagging those would upload each of them again.
+      if (event !== "add" || extraData?.skipAutoSync) {
         return;
       }
       await Zotero.Promise.delay(0);
@@ -297,7 +298,7 @@ import { findAnnotationColorName } from "../features/annotations/annotationColor
       const configuredColors = getPref(`annotationColors`);
       for (const id of ids) {
         const item = Zotero.Items.get(id);
-        if (!item || !item.isAnnotation()) {
+        if (!item || !item.isAnnotation() || !item.isEditable()) {
           continue;
         }
         const configuredName = findAnnotationColorName(configuredColors, item.annotationColor);
@@ -308,8 +309,12 @@ import { findAnnotationColorName } from "../features/annotations/annotationColor
         try {
           name = Zotero.getString(configuredName);
         } catch {}
-        item.addTag(name);
-        await item.saveTx();
+        try {
+          item.addTag(name);
+          await item.saveTx();
+        } catch (error) {
+          ztoolkit.log("Could not tag an annotation with its colour name", error);
+        }
       }
     });
     return () => {
