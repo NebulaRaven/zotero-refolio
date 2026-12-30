@@ -1,6 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import vm from 'node:vm';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { build as bundle, transform, type BuildOptions } from 'esbuild';
@@ -38,14 +40,16 @@ export function createUpdateManifest(manifest: Manifest, archive: Buffer) {
     applications: { zotero: { strict_min_version, strict_max_version } }
   }] } } };
 }
-export async function sourceFiles(): Promise<ArchiveEntry[]> {
-  const names = ['.gitignore', 'LICENSE', 'README.md', 'README.zh-CN.md', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml',
-    ...(await fs.readdir(root)).filter(name => /^tsconfig(?:\.[\w-]+)?\.json$/.test(name))];
-  const entries: ArchiveEntry[] = await Promise.all(names.map(async name => [name, await fs.readFile(path.join(root, name))]));
-  for (const directory of ['.github', 'addon', 'data', 'docs', 'scripts', 'src', 'tests']) {
-    entries.push(...await filesIn(path.join(root, directory), directory + '/'));
-  }
-  return entries.sort((a, b) => a[0].localeCompare(b[0], 'en'));
+/** Files Git tracks in a checkout and that exist in its working tree. */
+export async function trackedFiles(directory = root): Promise<string[]> {
+  const list = async (...options: string[]) => (await promisify(execFile)('git', ['ls-files', '-z', ...options],
+    { cwd: directory, maxBuffer: 1 << 26 })).stdout.split('\0').filter(Boolean);
+  const problem = `Packaging needs Git and a Git checkout of the project, but Git lists no tracked files in ${directory}`;
+  let tracked: string[], deleted: string[];
+  try { [tracked, deleted] = await Promise.all([list(), list('--deleted')]); }
+  catch (cause) { throw new Error(problem, { cause }); }
+  if (!tracked.length) throw new Error(problem);
+  return tracked.filter(name => !deleted.includes(name));
 }
 // The only third-party code bundled into the plugin.
 export const runtimePackages = ['zotero-plugin-toolkit', 'dayjs', 'runes', 'color-rna'] as const;
@@ -97,18 +101,12 @@ export async function compileScript(relativePath: string): Promise<string> {
   return result.code;
 }
 export async function addonFiles(): Promise<ArchiveEntry[]> {
-  const entries = (await filesIn(path.join(root, 'addon'))).filter(([name]) => name !== 'bootstrap.js');
+  // Untracked files in addon/ may be private or leftovers, so they stay out of the package.
+  const names = (await trackedFiles()).filter(name => name.startsWith('addon/') && name !== 'addon/bootstrap.js');
+  const entries = await Promise.all(names.map(async (name): Promise<ArchiveEntry> =>
+    [name.slice('addon/'.length), await fs.readFile(path.join(root, name))]));
   entries.push(['bootstrap.js', await compileScript('src/bootstrap.ts')]);
   entries.push(['chrome/content/dist/assets/pixi.js', await pixiBundle()]);
-  return entries;
-}
-export async function filesIn(directory: string, prefix = ''): Promise<ArchiveEntry[]> {
-  const entries: ArchiveEntry[] = [];
-  for (const entry of (await fs.readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name, 'en'))) {
-    const rel = prefix + entry.name;
-    if (entry.isDirectory()) entries.push(...await filesIn(path.join(directory, entry.name), rel + '/'));
-    else entries.push([rel, await fs.readFile(path.join(directory, entry.name))]);
-  }
   return entries;
 }
 export async function build() {
@@ -128,10 +126,8 @@ export async function build() {
   const archive = zip(entries);
   const out = path.join(root, 'dist');
   await fs.mkdir(out, { recursive: true });
-  const sources = await sourceFiles();
   const assets: ArchiveEntry[] = [
     [`refolio-${manifest.version}.xpi`, archive],
-    [`refolio-source-${manifest.version}.zip`, zip(sources.map(([name, bytes]) => ['zotero-refolio/' + name, bytes]))],
     ['updates.json', JSON.stringify(createUpdateManifest(manifest, archive), null, 2) + '\n']
   ];
   for (const [name, bytes] of assets) await fs.writeFile(path.join(out, name), bytes);

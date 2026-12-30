@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
-import { assemble, filesIn, root, validateManifest, compileScript, createUpdateManifest, sourceFiles } from '../scripts/build.mts';
+import { addonFiles, assemble, root, validateManifest, compileScript, createUpdateManifest } from '../scripts/build.mts';
 import { createHash } from 'node:crypto';
 import { zip } from '../scripts/zip.mts';
 import { spJournalSnapshots, spAppendJournalSnapshots } from '../src/core/journalHistory.ts';
@@ -26,7 +26,7 @@ test('defaults stay within the fork namespace and do not create a reading-progre
   assert.equal(prefs.get('extensions.zotero.stylepersonal.dateAddedColumn.deltaHour'),'system');
 });
 test('package excludes encrypted assets and upstream auto-updates',async()=>{
-  const files=await filesIn(root+'/addon');
+  const files=await addonFiles();
   assert.ok(!files.some(([name])=>name.includes('/pro/')||name.endsWith('.enc')));
   const manifest=JSON.parse(await fs.readFile(root+'/addon/manifest.json','utf8'));
   assert.equal(manifest.applications.zotero.id,'style-personal@nebularaven.local');
@@ -55,14 +55,6 @@ test('release updates point to the matching XPI, checksum and Zotero compatibili
     strict_max_version:manifest.applications.zotero.strict_max_version
   });
   assert.throws(()=>validateManifest({...manifest,version:'0.0.0'}), /match the plugin configuration/);
-});
-test('release source archive includes build inputs and excludes local profiles and output', async()=>{
-  const files=await sourceFiles();
-  const names=files.map(([name])=>name);
-  for(const name of ['src/index.ts','scripts/build.mts','pnpm-lock.yaml','LICENSE','.github/workflows/check.yml']) {
-    assert.ok(names.includes(name),name);
-  }
-  assert.ok(!names.some(name=>/^(work|dist|node_modules|\.git)\//.test(name)||name==='native-test-location.json'));
 });
 test('shutdown unregisters the preference pane by pane ID, not plugin ID',async()=>{
   let removed;

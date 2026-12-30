@@ -2,14 +2,14 @@
 
 ## Build
 
-Requires Node.js 24 or later and pnpm.
+Requires Node.js 24 or later, pnpm, and a Git checkout of the repository. The XPI takes only files tracked by Git from `addon/`, so add new ones with `git add` before building.
 
 ```sh
 pnpm install --frozen-lockfile
 pnpm run build
 ```
 
-The XPI, source archive, update manifest, checksums, and runtime bundle are written to `dist/`.
+The XPI, update manifest, checksums, and runtime bundle are written to `dist/`.
 
 ## Test
 
