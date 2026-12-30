@@ -127,7 +127,15 @@ import { findAnnotationColorName } from "../features/annotations/annotationColor
       if (response.status !== 200) {
         throw Object.assign(new Error("EasyScholar request failed"), { status: response.status });
       }
-      return response.json();
+      const body = await response.json() as { code?: number; msg?: string } | null;
+      // Errors arrive as HTTP 200 with their own code: 40002 for a wrong key and 40005 for a missing one.
+      const code = Number(body?.code ?? 200);
+      if (code !== 200) {
+        throw Object.assign(new Error("EasyScholar request failed"), {
+          status: code === 40002 || code === 40005 ? 401 : 0, serviceMessage: String(body!.msg || code)
+        });
+      }
+      return body;
     }
   };
   export var PUBLICATION_REQUEST_INTERVAL_MS = 600;
@@ -148,14 +156,18 @@ import { findAnnotationColorName } from "../features/annotations/annotationColor
     const value = error;
     return Number(value.status || value.statusCode || 0) || 0;
   }
-  export function showPublicationTagsError(error) {
+  export function showPublicationTagsError(error, provider) {
     const now = Date.now();
     if (now - lastPublicationTagsErrorNotice < 5000) {
       return;
     }
     lastPublicationTagsErrorNotice = now;
     const status = getHTTPStatus(error);
-    const text = status === 403 ? getString("publication-tags-rate-limited") : getString("publication-tags-fetch-failed", {
+    let text;
+    if (status === 401) text = getString("publication-tags-key-rejected", { args: { provider } });
+    else if (status === 403) text = getString("publication-tags-rate-limited");
+    else if (error.serviceMessage) text = getString("publication-tags-service-error", { args: { provider, message: error.serviceMessage } });
+    else text = getString("publication-tags-fetch-failed", {
       args: {
         status: status > 0 ? status : "network"
       }
@@ -205,10 +217,12 @@ import { findAnnotationColorName } from "../features/annotations/annotationColor
     const skipped = PublicationTagUpdateBackoff.skipped;
     // Zotero retries a 429 for up to an hour unless told not to; the backoff below handles throttling instead.
     const requestOptions = { noRetryOnThrottle: true };
-    const responses: Parameters<typeof spMergeRanks>[0] = [], failedNames: string[] = [];
-    let lastError, refused = false;
+    const responses: Parameters<typeof spMergeRanks>[0] = [];
+    let lastError, paused = false;
     for (const name of query.names) {
-      if (!canStart()) return;
+      if (!isCurrent()) return;
+      // A pause leaves the remaining names unasked; the answers received before it still count.
+      if (!canStart()) { paused = true; break; }
       try {
         // Manual requests get their own queue entries so they never share a dropped automatic one.
         const response = await publicationRequestScheduler.run(JSON.stringify([account, automatic, name]), () => {
@@ -216,25 +230,28 @@ import { findAnnotationColorName } from "../features/annotations/annotationColor
           if (garden) return getGardenJournalRank(name, apiKey, requestOptions);
           return easyScholar.get(`https://www.easyscholar.cc/open/getPublicationRank?secretKey=${encodeURIComponent(apiKey)}&publicationName=${encodeURIComponent(name)}`);
         }, skipped);
-        if (response === skipped || !isCurrent()) return;
+        if (!isCurrent()) return;
+        if (response === skipped) { paused = true; break; }
         if (!spValidJournalResponse(response)) throw new Error("Journal service returned an invalid response.");
         responses.push({ name, response });
       } catch (error) {
         if (!isCurrent()) return;
-        lastError = error; failedNames.push(name);
-        if (publicationTagUpdateBackoff.recordProviderStatus(account, getHTTPStatus(error))) refused = true;
+        lastError = error;
+        if (publicationTagUpdateBackoff.recordProviderStatus(account, getHTTPStatus(error))) paused = true;
       }
     }
+    const failedNames = query.names.filter(name => !responses.some(answer => answer.name === name));
     const result = spMergeRanks(responses);
-    if (!responses.length || !Object.keys(result.rank).length && lastError) {
+    if (!responses.length || !Object.keys(result.rank).length && failedNames.length) {
+      if (!lastError) return;
       if (automatic) publicationTagUpdateBackoff.recordFailure(query);
-      if (notificationPolicy.showError || trigger === "settings") showPublicationTagsError({ status: getHTTPStatus(lastError) });
+      if (notificationPolicy.showError || trigger === "settings") showPublicationTagsError(lastError, garden ? "Garden" : "EasyScholar");
       return;
     }
     publicationTagUpdateBackoff.recordSuccess(query);
     // An answer from the provider without a refusal shows that the account works again.
-    if (!refused) publicationTagUpdateBackoff.resumeProvider(account);
-    if (lastError) {
+    if (!paused) publicationTagUpdateBackoff.resumeProvider(account);
+    if (failedNames.length) {
       const previous = spGetAutomaticJournalRanks(localStorage, publicationTitle);
       if (previous && typeof previous === "object") result.rank = { ...previous, ...result.rank };
     }
@@ -244,7 +261,7 @@ import { findAnnotationColorName } from "../features/annotations/annotationColor
       popup.createLine({ text: publicationTitle, type: "default" });
       for (const [key, value] of Object.entries(result.rank)) popup.createLine({ text: `${key}: ${value}`, type: "success" });
       if (!Object.keys(result.rank).length) popup.createLine({ text: getString("ui-not-found"), type: "fail" });
-      if (lastError) popup.createLine({ text: getString("ui-failed-journal-queries", { args: { count: failedNames.length } }), type: "fail" });
+      if (failedNames.length) popup.createLine({ text: getString("ui-failed-journal-queries", { args: { count: failedNames.length } }), type: "fail" });
     }
     return Object.keys(result.rank).length ? 1 : 0;
   }

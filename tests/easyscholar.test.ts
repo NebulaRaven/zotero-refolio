@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { script } from './source.mts';
+import { testGetString } from './localization.ts';
+import { spMergeRanks, spValidJournalResponse } from '../src/core/journals.ts';
 
 async function ranks() {
   const ctx: vm.Context = {};
@@ -69,4 +71,64 @@ test('custom ranks read letters, explicit rank markers and digits', async () => 
   assert.deepEqual({ ...r.custom('school', 'Top[rank=3]') }, info(3, 'school', 'Top'));
   assert.deepEqual({ ...r.custom('school', '第4档') }, info(4, 'school', '第4档'));
   assert.deepEqual({ ...r.custom('school', 'Core') }, info(1, 'school', 'Core'));
+});
+
+async function lookups(names: Record<string, string[]>, answer: (name: string) => unknown, previous?: Record<string, string>) {
+  const asked: string[] = [], notices: string[] = [];
+  const stored: Array<{ title: string; rank: Record<string, string>; failedNames: string[] }> = [];
+  const ctx: vm.Context = { spMergeRanks, spValidJournalResponse, AbortSignal, getString: testGetString, getErrorMessage: String,
+    getPref: key => key === 'easyscholar.secretKey' ? 'KEY' : undefined,
+    window: { alert: assert.fail, fetch: async url => {
+      const name = new URL(url).searchParams.get('publicationName')!; asked.push(name);
+      return { status: 200, json: async () => answer(name) };
+    } },
+    Zotero: { Promise: { delay: () => new Promise(resolve => setImmediate(resolve)) } },
+    ztoolkit: { ProgressWindow: class { createLine({ text }) { notices.push(text); return this; } show() { return this; } } },
+    spGetJournalQuery: title => ({ provider: 'easyscholar', identity: title, names: names[title] }),
+    spJournalPreferences: () => ({ account: 'account' }), spJournalStorageOpen: () => true,
+    spGetAutomaticJournalRanks: () => previous,
+    spStoreJournalLookup: async (_storage, title, _query, result, failedNames) => {
+      stored.push({ title, rank: { ...result.rank }, failedNames: [...failedNames] }); return true;
+    } };
+  for (const file of ['rateLimitedRequestScheduler', 'publicationTagUpdatePolicy', 'base']) {
+    vm.runInNewContext(await script(new URL(`../src/upstream/utils/${file}.ts`, import.meta.url)), ctx);
+  }
+  const run = (title: string, trigger = 'automatic') => ctx.updatePublicationTags({ get: () => undefined }, title, trigger);
+  return { asked, notices, stored, run, paused: () => !ctx.publicationTagUpdateBackoff.allows({ identity: 'any' }, 'account') };
+}
+const answered = (all: Record<string, unknown>) => ({ code: 200, msg: 'SUCCESS', data: { officialRank: { all } } });
+
+test('a key that EasyScholar rejects pauses the account and is named in the notice', async () => {
+  for (const code of [40002, 40005]) {
+    const f = await lookups({ A: ['A', 'A2'], B: ['B'] }, () => ({ code, msg: 'Key错误', data: null }));
+    await f.run('A'); await f.run('B');
+    assert.deepEqual(f.asked, ['A']); assert.equal(f.paused(), true);
+    await f.run('B', 'context-menu');
+    assert.deepEqual(f.notices, ['EasyScholar rejected the API key. Check it in Refolio settings.']);
+    assert.deepEqual(f.stored, []);
+  }
+});
+
+test('other EasyScholar errors show the message of the service and do not pause the account', async () => {
+  const f = await lookups({ A: ['A'], B: ['B'] }, () => ({ code: 50000, msg: '系统维护', data: null }));
+  await f.run('A', 'context-menu'); await f.run('B');
+  assert.deepEqual(f.notices, ['EasyScholar returned an error: 系统维护']);
+  assert.deepEqual(f.asked, ['A', 'B']); assert.equal(f.paused(), false);
+});
+
+test('ranks received before the provider pauses are stored with the unasked names and keep the pause', async () => {
+  const f = await lookups({ A: ['A', 'A2', 'A3'] }, name => name === 'A' ? answered({ sciif: 2 }) : { code: 40002, msg: 'Key错误' }, { pku: 'Old', sciif: '1' });
+  assert.equal(await f.run('A'), 1);
+  assert.deepEqual(f.asked, ['A', 'A2']);
+  assert.deepEqual(f.stored, [{ title: 'A', rank: { pku: 'Old', sciif: '2' }, failedNames: ['A2', 'A3'] }]);
+  assert.equal(f.paused(), true);
+});
+
+test('a journal waiting in the queue when another one is refused stores its earlier answer', async () => {
+  const f = await lookups({ A: ['A', 'A2'], B: ['B'], C: ['C', 'C2'] },
+    name => name === 'B' ? { code: 40002, msg: 'Key错误' } : answered(name === 'A' ? { sciif: 2 } : {}));
+  await Promise.all([f.run('A'), f.run('C'), f.run('B')]);
+  assert.deepEqual(f.asked, ['A', 'C', 'B']);
+  assert.deepEqual(f.stored, [{ title: 'A', rank: { sciif: '2' }, failedNames: ['A2'] }], 'an empty answer with names left to ask is no result');
+  assert.equal(f.paused(), true);
 });

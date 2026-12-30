@@ -507,7 +507,7 @@ test('history keeps provider, name and metric years separate without copying sta
   assert.equal(f.ctx.spGetAutomaticJournalRanks(f.storage, 'Original').JCR, 'Q2');
 });
 
-test('a lookup sharing a queued request that the backoff skipped stores nothing', async () => {
+test('a lookup sharing a queued request that the backoff skipped keeps the answer it already has', async () => {
   const f = await fixture({ 'publicationTagsColumn.aliases': JSON.stringify({ B: ['B2'] }) });
   vm.runInNewContext(await script(new URL('upstream/utils/rateLimitedRequestScheduler.ts', root)), f.ctx);
   f.ctx.publicationRequestScheduler = new f.ctx.RateLimitedRequestScheduler(600, { now: f.now,
@@ -516,7 +516,8 @@ test('a lookup sharing a queued request that the backoff skipped stores nothing'
   // B's second name joins the request B2 queued for its first name; A's refusal then pauses the provider before it starts.
   await Promise.all([f.run('B'), f.run('A'), f.run('B2')]);
   assert.deepEqual(f.calls, ['B', 'A']);
-  assert.equal(f.cache.get('B'), undefined);
+  assert.deepEqual(plain(f.cache.get('B')!.rank), { sciif: '1' });
+  assert.deepEqual(plain(f.cache.get('B')!.rankLookup.failedNames), ['B2']);
   assert.equal(f.cache.get('B2'), undefined);
 });
 
