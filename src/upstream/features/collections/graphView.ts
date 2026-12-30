@@ -363,8 +363,9 @@ import { registerNotify } from "../../platform/zotero/notifier.ts";
     async createContainer() {
       const doc = this.libraryView?.ownerDocument ?? this.ownerWindow.document;
       const root = this.libraryView ?? doc;
-      const getTreeNode = () => root.querySelector("#item-tree-main, #item-tree-main-default, .item-tree-main")
-        ?? this.libraryView?.getElement("zotero-items-tree")?.firstElementChild;
+      // Until items load, Zotero shows a loading message and a table placeholder without an id; React clears or
+      // replaces both. Ids end in the kind of view and, in further library tabs, the tab id.
+      const getTreeNode = () => root.querySelector('.virtualized-table[id^="item-tree-main"]');
       if (!getTreeNode()) {
         await new Promise<void>(resolve => {
           const finish = () => { observer.disconnect(); resolve(); };

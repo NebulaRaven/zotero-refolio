@@ -30,6 +30,33 @@ test('tag hubs show the tag rather than their id and clicking one selects its pa
   assert.deepEqual([...selected], [1, 2]);
 });
 
+for (const tableID of ['item-tree-main-default', 'item-tree-main-recentlyRead', 'item-tree-main-default-tab-x1'])
+  test(`the graph waits for the item table #${tableID} instead of mounting in the loading message`, async () => {
+    const node = (className: string, id = '') => ({ className, id, children: [] as unknown[], append(child: unknown) { this.children.push(child); } });
+    const message = node('items-tree-message'), placeholder = node('virtualized-table'), table = node('virtualized-table', tableID);
+    let rows = [message, placeholder], mutated: (() => void) | undefined, disconnected = 0;
+    const matches = (selector: string) => {
+      const [, className, prefix] = selector.match(/^\.([\w-]+)\[id\^="([\w-]+)"\]$/) ?? [];
+      return rows.find(row => prefix && row.className === className && row.id.startsWith(prefix)) ?? null;
+    };
+    const libraryView = { tabID: 'tab-x1', ownerDocument: {}, querySelector: matches,
+      getElement: () => ({ get firstElementChild() { return rows[0]; } }) };
+    const element = () => ({ style: {}, append() {}, insertBefore() {} });
+    const ctx = await loadGraphView({ getPref: () => false, config: { addonRef: 'stylepersonal' },
+      ztoolkit: { log() {}, UI: { createElement: (_doc, _tag, options) => ({ ...element(), style: options.styles || {} }) } },
+      spElement: element, spBuildGraphControls() {}, spMakeGraphResizable() {} });
+    const view = Object.create(ctx.GraphView.prototype);
+    Object.assign(view, { libraryView, active: true, cleanups: [], getTheme: () => 'light', setTheme() {},
+      owner: { MutationObserver: class { constructor(callback: () => void) { mutated = callback; } observe() {} disconnect() { disconnected++; } } } });
+    const mounted = view.createContainer();
+    await Promise.resolve();
+    assert.equal(message.children.length + placeholder.children.length, 0);
+    mutated!(); assert.equal(disconnected, 0);
+    rows = [message, table]; mutated!(); await mounted;
+    assert.deepEqual(table.children, [view.container]);
+    assert.equal(message.children.length, 0); assert.equal(disconnected, 1);
+  });
+
 class Paper {
   declare id: number; declare libraryID: number; declare key: string; declare itemType: string;
   declare date: string; declare tags: string[];

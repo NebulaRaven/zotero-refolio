@@ -73,6 +73,9 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
   };
   const change = element => element.dispatchEvent(new element.ownerDocument.defaultView.Event('change', { bubbles: true }));
   const graphFrame = () => (Array.from(mainDocument.querySelectorAll('iframe')) as GraphFrame[]).find(frame => frame.getAttribute('src')?.includes('stylepersonal/content/dist/index.html'));
+  const visible = (root, selector) => (root.querySelector(selector)?.getBoundingClientRect().height ?? 0) > 0;
+  // Zotero hides the item table while its loading message shows, so both are visible only once items have loaded.
+  const graphShown = root => visible(root, '.virtualized-table[id^="item-tree-main"]') && visible(root, '.sp-graph');
   const answerPrompt = (choice: 'accept' | 'cancel', remember: boolean, screenshot?: string) => {
     let seen = 0, error: unknown;
     const observer = { observe(subject) {
@@ -359,6 +362,7 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
     const frame = await waitFor(() => (Array.from(win.document.querySelectorAll("iframe")) as GraphFrame[]).find(frame => frame.getAttribute("src")?.includes("stylepersonal/content/dist/index.html") && frame.contentWindow?.renderer), "Graph iframe did not initialize");
     await addon.api.refreshGraphView!();
     assert(frame.contentWindow.renderer.nodes.length >= 2, "Graph did not render the test items");
+    await waitFor(() => graphShown(win.document), "Graph is hidden after items loaded");
     report.graphNodeCount = frame.contentWindow.renderer.nodes.length;
   });
   await check('Native confirmation remembers each choice independently', async () => {
@@ -826,6 +830,11 @@ async function runRefolioNativeSmoke(options: { profile: string; dataDir: string
         assert(firstGraph?.isConnected && original.querySelector('.sp-graph') === firstGraph, 'Opening another tab removed the first graph');
         await waitFor(() => second.getElement('zotero-tag-selector')?.querySelector('.nested-tags'), 'Second tag selector was not initialized');
         await second.itemsView.selectItems([paper.id]);
+        await waitFor(() => graphShown(second), 'New tab graph is hidden after items loaded', 50);
+        const toggle = second.querySelector(`#stylepersonal-${id}`) as HTMLElement | null;
+        assert(toggle, 'New tab graph button is missing');
+        toggle.click(); await waitFor(() => !visible(second, '.sp-graph'), 'Graph button did not hide the new tab graph', 20);
+        toggle.click(); await waitFor(() => graphShown(second), 'Graph button did not show the new tab graph', 20);
         await addon.api.refreshGraphView!();
         assert(second.querySelectorAll('.sp-graph').length === 1 && original.querySelectorAll('.sp-graph').length === 1, 'Duplicate graphs');
         assert(storage === addon.api.storage, 'Opening another tab replaced shared storage');
